@@ -2,23 +2,25 @@
 
 单台摄像头 → YOLOv8n 检出人员 → 取检测框底边中点（落脚点）→ 地面四点标定求单应矩阵 → 映射为场地平面坐标 → 实时叠加显示 + CSV 记录。
 
-对应方案文档《基于视觉传感的室内检测与定位系统设计方案》第 5 章的四模块划分。
-
 ## 0. 环境
 
-P2/P3 新增 SciPy 线性分配依赖。两机同步当前代码、web 目录和 requirements.txt，在项目 Python 3.9 环境检查 `python -c "from scipy.optimize import linear_sum_assignment"`。未安装时运行 `python -m pip install scipy==1.13.1`。
-
-原 Windows 部署使用 conda 的 yolov8 环境：
+要求 Python 3.9+，依赖版本见 `requirements.txt`。推荐用 conda 或 venv 建一个独立环境：
 
 ```bash
-conda activate yolov8
-# 或不做激活，直接指定解释器
-D:/miniconda3/envs/yolov8/python.exe main.py
+conda create -n indoor-loc python=3.9 -y
+conda activate indoor-loc
+pip install -r requirements.txt
 ```
 
-实测环境：Python 3.9.23 / opencv 4.9.0 / ultralytics 8.3.221 / torch 2.5.1+cu121 / RTX 4060 Laptop。
+验证依赖是否齐全：
 
-权重用本机已有的 `D:/ComputerVision/traffic/yolov8n.pt`，或复制到项目根目录后保持默认配置。**不要**让它自动联网下载。
+```bash
+python -c "from scipy.optimize import linear_sum_assignment; import fastapi, uvicorn; print('ok')"
+```
+
+验证过的版本组合：Python 3.9 / opencv 4.9.0 / ultralytics 8.3.221 / torch 2.5.1。需要 GPU 加速时，请安装与本机显卡匹配的 CUDA 版 PyTorch。
+
+权重默认读取项目根目录的 `yolov8n.pt`。如果缺失，把 YOLOv8n 权重放到项目根目录，或修改 `config.py` 里的 `WEIGHTS`。**不要**让它自动联网下载。
 
 ## 1. 五分钟跑通
 
@@ -55,7 +57,7 @@ python metrics.py fps --summary run_summary.json
 
 ## 3. 关于用笔记本摄像头实时采集
 
-可以，已实测在本机跑通 1920×1080@30fps（MSMF 后端 + MJPG）。三个注意点：
+可以，已实测可跑通 1920×1080@30fps（MSMF 后端 + MJPG）。三个注意点：
 
 - **广角畸变**：内置摄像头是广角镜头，画面边缘的目标落脚点会被拉偏，尽量让人在画面中间 2/3 区域活动。
 - **必须固定**：这是硬约束，不是建议。相机一动，标定就废。
@@ -70,7 +72,7 @@ python metrics.py fps --summary run_summary.json
 | 数据集 | 机位 | 标注 | 用途 |
 |---|---|---|---|
 | **MOT17**（静态机位序列 02/04/05/09/10/11/13） | 固定相机，1080P | 逐帧 person 框 | **首选**。符合"相机固定"前提，带标注能自动算召回率，替代"人工数 200 帧" |
-| **CrowdHuman** | 混合 | 全身框 + 头框 + 可见区 | 压测遮挡与粘连（对应方案第 8 章局限一） |
+| **CrowdHuman** | 混合 | 全身框 + 头框 + 可见区 | 压测遮挡与粘连 |
 | **PETS2009**（S2.L1 / S3） | 固定相机、俯视 | person 框 | 视角最接近"地面平面"假设 |
 | **CAVIAR** | 固定相机（室内商场/走廊） | person 框 | 纯室内，光照接近方案假设 |
 | **Oxford Town Centre** | 固定相机 | 2500 帧头部标注 | 带相机标定信息，适合验证平面映射几何正确性 |
@@ -94,12 +96,12 @@ MOT17-04/
 然后：
 
 ```bash
-python tools/check_dataset.py --seq D:/datasets/MOT17-04
-python metrics.py recall --seq D:/datasets/MOT17-04
-python main.py --source D:/datasets/MOT17-04/img1 --no-show
+python tools/check_dataset.py --seq path/to/MOT17-04
+python metrics.py recall --seq path/to/MOT17-04
+python main.py --source path/to/MOT17-04/img1 --no-show
 ```
 
-**注意**：换视频 = 换机位 = H 失效，回放数据集前要先在数据集画面上重新标定一次（用 `calib.py --source D:/datasets/MOT17-04/img1`，真实米制距离可以假设，比如按 10 m × 8 m 算，出来的就是场地相对坐标）。
+**注意**：换视频 = 换机位 = H 失效，回放数据集前要先在数据集画面上重新标定一次（用 `calib.py --source path/to/MOT17-04/img1`，真实米制距离可以假设，比如按 10 m × 8 m 算，出来的就是场地相对坐标）。
 
 ## 5. 验收对照
 
@@ -118,7 +120,7 @@ python main.py --source D:/datasets/MOT17-04/img1 --no-show
 3. 按 `0` 取消标签，按 `q` 退出。
 4. `python metrics.py locate --csv results.csv --gt groundtruth.csv`
 
-`results.csv` 第 9 列 `point_id` 是评测辅助列（未打标签为 -1），交作业前可以整列删掉，前 8 列严格按方案表 6-1。
+`results.csv` 前 8 列依次是帧号、时间戳、帧内序号、像素坐标 (u, v)、世界坐标 (x, y) 和置信度；第 9 列 `point_id` 是评测辅助列（未打标签为 -1），第 10~12 列 `track_id`、`fx`、`fy` 是跟踪辅助列，不需要时可整列删掉。
 
 ### 如何判断结果
 
@@ -143,7 +145,7 @@ python main.py --source D:/datasets/MOT17-04/img1 --no-show
 2. **帧率别开着显示测**：`cv2.waitKey(1)` 每帧阻塞，1080P 下显示本身就是瓶颈。`--no-show` 出来的数才是真实处理帧率，`run_summary.json` 里两个数都记了。
 3. **`MIN_BOX_H = 40` 是按 1080P 定的**：换 720P 要乘 2/3（约 27），换 480P 要乘 0.44（约 18）。经验做法：站到最远有效距离，看框高多少，取那个值的 80%。
 4. **首次推理含 CUDA 初始化**：`main.py` 有 `--warmup 3`，默认把前 3 帧排除在帧率统计外，别手动删。
-5. **标定分辨率和运行分辨率不一致**：`Locator.match_frame_size()` 会自动等比缩放像素坐标并打 `[warn]`，但如果长宽比不同（比如 16:9 标定、4:3 运行），结果一定错，必须重标。
+5. **标定分辨率和运行分辨率不一致**：`Locator.match_frame_size()` 会自动等比缩放像素坐标并打 `[warn]`；但如果长宽比不同（比如 16:9 标定、4:3 运行），程序会直接报错退出，必须恢复原分辨率或重新标定。
 
 ## 7. 单机跟踪与双机融合
 
@@ -170,7 +172,7 @@ python calib.py --source 0 --shared common_ground.json --out calib_A.json
 python calib.py --source 1 --shared common_ground.json --out calib_B.json
 ```
 
-标定文件里会写入 `world_hash`（按角点顺序计算的四个世界点指纹，角点对应反了指纹也会不同）。设备上线时把指纹报给中心站，
+标定文件里会写入 `world_hash`（按角点输入顺序对四个世界点取的指纹，不排序；角点顺序不同或对应反了，指纹都会不同）。设备上线时把指纹报给中心站，
 **指纹不一致中心站直接报 `[ERROR] 坐标系不一致`**——这比事后看融合误差靠谱得多。
 
 **② 时间同步。** 每帧带 epoch 时间戳（`time.time()`），跨机用 NTP 校时（Windows 的 w32time 即可），
@@ -198,9 +200,9 @@ python tools/fake_node.py --dev cam-B --x0 1.15 --y0 1.05 --vx 0.06
 
 ### 本机跟踪与双机融合
 
-- 检测与定位。原始测量始终写在 x、y 列。track_id 是独立设备内的持续编号，fx、fy 是卡尔曼滤波值。obj_idx 仍只代表本帧排序。图像中显示轨迹线和滤波坐标，原始落脚点用红点标记。
+- 检测与定位。原始测量始终写在 x、y 列。track_id 是独立设备内的持续编号，fx、fy 是卡尔曼滤波值。obj_idx 仍只代表本帧排序。图像中显示轨迹线和滤波坐标，原始落脚点用红点标记；框、轨迹线、落脚点与网页色点统一按轨迹配色，8 种颜色只分给当前活跃轨迹，轨迹过期后释放，避免多人撞色。
 - 跟踪。tracking.py 在地面坐标上实现 ByteTrack 式两阶段匹配，先按预测距离一对一分配高分框，再用低分框更新未匹配轨迹。低分框不创建新轨迹，不写入实测表。速度模型采用平面匀速假设，默认保留失联轨迹 0.85 秒。
-- 双机。两机用不同设备名，分别标定同一组物理角点，并校准系统时钟。中心站最多融合两路。缺少标定、指纹不符、世界点顺序不同或本轮注册超过两路时，暂停融合，原始记录继续保存。若设备列表变化，重新启动中心站并让节点重新注册。
+- 双机。两机用不同设备名，分别标定同一组物理角点，并校准系统时钟。中心站最多融合两路。缺少标定、指纹不符、世界点顺序不同或同时注册超过两路时，暂停融合，原始记录继续保存。设备断开后中心站自动注销该设备，节点重连会自动重新注册；如需清理现场状态可重启中心站。
 - 时间与空间。fusion.py 默认等待 160 ms 以容纳乱序，在 80 ms 内择近配帧，按速度回推至较早帧。地面距离不超过 0.50 m 的候选执行一对一最小代价匹配。配对后按检测置信度加权，未配对的单路观测直接保留。已处理时刻之前的迟到帧只进入原始表。
 - 结果。hub_results.csv 保存原始观测和本地轨迹，hub_results.fused.csv 保存全局轨迹。dual 表示双路融合，single 表示单路观测，predicted 表示两路未观测到该目标且仍有后续帧时的短时预测（最多 0.35 秒）。sources 依次记录设备名、帧号、局部轨迹号、帧内序号和采集时间。不同运行之间 ID 不可比较。
 - 参数与验证。距离、时长、噪声参数在 config.py。用 `python tools/benchmark_tracking.py --seed 2026` 复现独立噪声与遮挡模拟。模拟结果不代表现场精度。若拥挤交叉、脚部截断、系统时钟偏移或标定有偏差，可能换号、重计或误合并。
@@ -224,11 +226,10 @@ python tools/fake_node.py --dev cam-B --x0 1.15 --y0 1.05 --vx 0.06
 ```bash
 # A 机（hub 机）：页面有「启动 hub」「启动 cam-A」按钮
 python ui.py --role hub --calib calib_cam-A.json
-# 或双击 run_ui_hub.bat
 
 # B 机（设备机）：页面有 hub 地址输入框 +「启动 cam-B」按钮
+# B 机连的是 A 机局域网 IP:9000，不是 127.0.0.1
 python ui.py --dev cam-B --hub 192.168.1.10:9000 --calib calib_cam-B.json
-# 或双击 run_ui_node.bat cam-B 192.168.1.10:9000 0
 ```
 
 - 页面布局：顶部状态徽章、按钮区、本机摄像头画面（叠加检测框与落脚点）、右侧人数 / 帧率 / 位置点列表 / 错误提示
@@ -236,7 +237,7 @@ python ui.py --dev cam-B --hub 192.168.1.10:9000 --calib calib_cam-B.json
 - 画面通过 MJPEG 流（`/stream`）推给浏览器；状态每 600ms 轮询 `/api/status`
 - A 机「启动 hub」在 ui.py 进程内创建 Hub 对象并起 `server_thread`（不弹 `--view` 窗口），停止时写 `hub_summary.json`，关闭 ui.py 时一并停掉
 - B 机先探测 hub 端口再启动，连不上会直接提示，不会干等
-- 页面有「场地标定」按钮（A、B 机都有）：抓取当前画面（设备运行中取最新原始帧，未运行则现场抓一帧），按左上 → 右上 → 右下 → 左下的顺序点四个地面角点；世界坐标取自 `common_ground.json`，保存后生成/覆盖 `calib_<dev>.json` 并显示闭合误差与 world_hash；标定后需重新启动设备生效
+- 页面有「场地标定」按钮（A、B 机都有）：抓取当前画面（设备运行中取最新原始帧，未运行则现场抓一帧；画面不对可点「重新抓帧」），按左上 → 右上 → 右下 → 左下的顺序点四个地面角点；世界坐标取自 `common_ground.json`，保存后生成/覆盖 `calib_<dev>.json` 并显示闭合误差与 world_hash；标定后需重新启动设备生效
 - 中心站汇总卡片头显示各设备 world_hash 是否一致（一致为绿色「坐标系一致」，不一致标红「坐标系不一致」）
 - 依赖 `fastapi==0.115.14`、`uvicorn==0.34.3`，两台机器都要装（已写入 requirements.txt）
 - `--host 0.0.0.0` 可让局域网其他机器打开页面（默认只监听 127.0.0.1）；`--no-browser` 不自动弹浏览器
@@ -292,17 +293,7 @@ python metrics.py locate --csv 解压目录/results.csv --gt 解压目录/ground
 地面平面假设、只传结果不传视频。最后一点在照护类场景里是实打实的优势——
 设备端只发几十字节坐标，原始画面不出机器，隐私风险远低于传视频流的方案。
 
-### 8.3 和其他选题的关系
-
-同批选题大多属于「重建 / 建图」类（激光-视觉融合重建、稠密三维重建、SLAM、3DGS、
-游戏场景重建），产出是**场景的模型**；本课题属于「感知 + 定位」类，产出是**人的位置**。
-
-这带来一个实际优势：**指标最硬。** 重建类很难一句话说清精度，本课题可以直接给
-「平均定位误差 0.23 m、召回率 0.93、1080P 34 FPS」。代价是单目单模态，
-若课程强调「多模态」，可用多相机协同（已有代码）作为第一层回答，
-再视预算补单目深度或 2D 激光雷达。
-
-### 8.4 场景对参数的影响
+### 8.3 场景对参数的影响
 
 - **视场**：单台笔记本相机在 3~5 m 距离上，1080P 下有效地面宽度约 4~6 m；覆盖更大场地要靠多机拼接。
 - **精度**：标定点附近最好，远离标定点误差放大，这是单应的固有特性（见第 6 节第 5 条）。
@@ -334,12 +325,9 @@ indoor-loc/
 ├── common_ground.json   公共地面控制点（多设备必用）
 ├── groundtruth.example.csv   9 个控制点真值模板
 ├── yolov8n.pt           YOLOv8n 权重（离线可用，不用联网下）
-├── requirements.txt     版本备查（本机已装好）
-├── run_hub.bat          双击启动中心站
-├── run_node.bat         双击启动设备端（参数：设备名、中心站地址、摄像头序号）
-├── run_ui_hub.bat       双击启动图形化控制台（A 机：hub + cam-A）
-├── run_ui_node.bat      双击启动图形化控制台（B 机：参数同上）
+├── requirements.txt     依赖版本清单
 ├── DEPLOY_TWO_LAPTOPS.md         最新双机部署步骤（以此文件为准）
+├── tests/               离线回归测试（unittest，不依赖摄像头）
 └── tools/
     ├── make_demo_video.py    合成测试视频，无摄像头时验证管道
     ├── check_dataset.py      数据集自检
@@ -347,7 +335,8 @@ indoor-loc/
     ├── fake_node.py          假设备端，验证中心站链路
     ├── doctor.py             上机前自检（依赖/显卡/摄像头/标定/网络）
     ├── analyze_multi.py      多设备数据体检（时间对齐/坐标一致性/标定几何）
-    └── check_known_point.py  已知点校验（标定精度 + 跨设备一致性）
+    ├── check_known_point.py  已知点校验（标定精度 + 跨设备一致性）
+    └── md_to_manual_docx.py  README / 部署文档转 Word 手册
 ```
 
 无摄像头 / 无数据集时先验证管道能不能跑通：

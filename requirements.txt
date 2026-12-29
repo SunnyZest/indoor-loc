@@ -1,5 +1,5 @@
-# 本机 D:\miniconda3\envs\yolov8 已全部装好，此文件仅作备查 / 换机复现用。
-# 版本号按本机实测固定，不要用 pip install xxx 装最新版。
+# 依赖版本固定为已验证组合，不要随意升级到最新版。
+# 安装：pip install -r requirements.txt
 opencv-python==4.9.0.80
 numpy==1.26.4
 ultralytics==8.3.221
