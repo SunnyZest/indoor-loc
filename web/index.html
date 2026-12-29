@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>indoor-loc 控制台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot" id="roleDot"></span>
+    <span class="title">indoor-loc 控制台</span>
+    <span class="badge" id="roleBadge">设备端</span>
+  </div>
+  <div class="badges">
+    <span class="badge off" id="hubBadge" hidden>hub：已停止</span>
+    <span class="badge off" id="devBadge">设备：未启动</span>
+  </div>
+</header>
+
+<main>
+  <nav class="lab-nav"><button id="monitorTab" aria-pressed="true">实时监控</button><button id="labTab" aria-pressed="false">九点评测</button></nav>
+  <section class="card controls">
+    <div class="row" id="hubControls" hidden>
+      <button class="btn primary" id="btnHubStart">启动 hub</button>
+      <button class="btn" id="btnHubStop">停止 hub</button>
+    </div>
+    <div class="row" id="devControls">
+      <label class="field" id="hubAddrField" hidden>
+        <span>hub 地址</span>
+        <input id="hubAddr" placeholder="192.168.1.10:9000" spellcheck="false">
+      </label>
+      <button class="btn primary" id="btnDevStart">启动设备</button>
+      <button class="btn" id="btnDevStop">停止设备</button>
+    </div>
+    <div class="row">
+      <button class="btn" id="btnCalib">场地标定</button>
+    </div>
+    <div class="hint" id="hint"></div>
+  </section>
+
+  <section id="lab" hidden>
+    <div class="lab-header">
+      <div><h2>九点定位实验</h2><div class="muted" id="labDevice">本机独立采样</div></div>
+      <div class="row">
+        <select id="pastRuns" aria-label="历史实验"></select>
+        <a class="btn" id="pastZip" hidden>下载历史结果</a>
+        <button class="btn" id="newRun" hidden>新建实验</button>
+        <a class="btn primary" id="exportRun" hidden>导出实验包 ↓</a>
+      </div>
+    </div>
+    <div class="card" id="setup">
+      <div class="lab-header"><strong>核对九个实测点位（米）</strong>
+        <div class="row">
+          <button class="btn" id="fillGrid">按场地生成</button>
+          <button class="btn" id="loadTruth">导入真值 CSV</button>
+          <input type="file" accept=".csv" id="truthFile" hidden>
+        </div>
+      </div>
+      <p class="muted">建议在标定区域内独立布点。预填坐标仅供布点参考，请用卷尺核对后修改，点号对应地面标记。</p>
+      <div class="nine" id="truthGrid"></div>
+      <div class="lab-header setup-end">
+        <div class="row">
+          <label>每点采样 <input id="duration" type="number" min="3" max="30" value="3"> 秒</label>
+          <label><input id="verified" type="checkbox"> 已核对九点真值</label>
+        </div>
+        <div class="row"><button class="btn" id="backRun" hidden>返回当前实验</button><button class="btn primary" id="startRun">创建实验</button></div>
+      </div>
+    </div>
+    <div id="labAlert" role="status"></div>
+    <div id="workbench" hidden>
+      <div class="lab-data card">
+        <div><span>完成点位</span><b id="completed"></b></div>
+        <div><span>有效帧比例</span><b id="coverage"></b></div>
+        <div><span>原始九点平均误差</span><b id="average"></b></div>
+        <div><span>同帧滤波后误差</span><b id="smoothAvg"></b></div>
+        <div><span>验收结果</span><b id="verdict"></b></div>
+      </div>
+      <div class="lab-cols">
+        <div class="card">
+          <div class="card-head">选择采样点<span class="small muted" id="rule"></span></div>
+          <div class="nine" id="pointGrid"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><span id="target"></span><span id="timer" class="muted"></span></div>
+          <div class="video-wrap" id="labVideo"></div>
+          <div class="lab-header sampling">
+            <span id="live"></span>
+            <button class="btn primary" id="take">开始采样</button>
+            <button class="btn" id="cancelTake" hidden>取消采样</button>
+          </div>
+          <progress id="sampleTime" value="0" max="3"></progress>
+          <div class="muted" id="guidance" aria-live="polite"></div>
+        </div>
+      </div>
+      <div class="lab-cols" id="plots" hidden>
+        <div class="card"><strong>各点逐帧平均误差</strong><img id="errors" alt="各点误差与验收参考线"></div>
+        <div class="card"><strong>真实位置与测量均值</strong><img id="positions" alt="地面位置偏差分布"></div>
+      </div>
+      <div class="card">
+        <div class="row" id="compareRow" hidden>
+          <button class="btn" id="compareBtn">对比同帧双机结果</button>
+          <span class="muted" id="compareText"></span>
+          <a id="compareFile" hidden download>下载对比表</a>
+        </div>
+        <div class="card-head">采样明细<span class="muted small">坐标与距离单位均为米</span></div>
+        <div class="table-scroll"><table>
+          <thead><tr><th>点位</th><th>真值 X, Y</th><th>均值 X, Y</th><th>有效帧 / 总帧</th><th>有效率</th><th>均值偏差</th><th>原始误差</th><th>滤波误差</th><th>原始 P95</th><th>最大误差</th></tr></thead>
+          <tbody id="pointRows"></tbody>
+        </table></div>
+        <p class="muted">仅计入有效区域内恰有一个定位结果的帧。原始坐标用于验收，滤波与双机结果仅作对照。各点先取逐帧欧氏距离的平均值，再对九点等权平均。P95 表示第 95 百分位误差。</p>
+      </div>
+    </div>
+  </section>
+  <section class="layout">
+    <div class="card video">
+      <div class="card-head">
+        <span id="videoTitle">本机画面</span>
+        <span class="muted small" id="videoSub">未启动</span>
+      </div>
+      <div class="video-wrap" id="monitorVideo">
+        <img id="stream" alt="camera stream" hidden>
+        <div class="placeholder" id="placeholder">点击「启动设备」后显示本机摄像头画面</div>
+      </div>
+    </div>
+
+    <aside class="side">
+      <div class="card">
+        <div class="card-head"><span>实时状态</span></div>
+        <div class="metrics">
+          <div class="metric">
+            <div class="label">画面人数</div>
+            <div class="value" id="mPersons">0</div>
+          </div>
+          <div class="metric">
+            <div class="label">处理帧率</div>
+            <div class="value" id="mFps">0.0</div>
+          </div>
+        </div>
+        <div class="muted small" id="mStats">等待设备上报检测统计</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><span>跟踪位置（米）</span><span class="muted small">滤波值 / 置信度</span></div>
+        <div id="objList" class="obj-list">
+          <div class="muted small">暂无目标</div>
+        </div>
+      </div>
+
+      <div class="card error-card" id="errorCard" hidden>
+        <div class="card-head"><span>错误</span></div>
+        <div id="errorText" class="error-text"></div>
+      </div>
+    </aside>
+  </section>
+
+  <section class="card hub-panel" id="hubPanel" hidden>
+    <div class="card-head">
+      <span>中心站汇总</span>
+      <span class="head-right">
+        <span class="badge off" id="hashBadge" hidden></span>
+        <span class="muted small" id="hubSummaryText">hub 未运行</span>
+      </span>
+    </div>
+    <div class="fusion-panel">
+      <div class="row">
+        <strong>全局轨迹</strong>
+        <span id="fusionInfo" class="muted">等待中心站</span>
+        <a id="fusedFile" class="btn" href="/api/hub/fused.csv" download hidden>下载融合 CSV ↓</a>
+      </div>
+      <div class="row" id="globalTargets"></div>
+    </div>
+    <div class="hub-grid">
+      <div class="hub-view">
+        <div class="sub-head">俯视图（地面坐标）</div>
+        <div class="hub-canvas">
+          <img id="hubStream" alt="hub view" hidden>
+          <div class="placeholder" id="hubPlaceholder">启动 hub 后显示俯视图</div>
+        </div>
+      </div>
+      <div class="hub-devices">
+        <div class="sub-head">两路设备画面</div>
+        <div class="device-grid" id="deviceGrid">
+          <div class="muted small" id="deviceEmpty">hub 未运行</div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="modal-mask" id="calibModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <span>场地标定</span>
+      <button class="btn" id="calibClose">关闭</button>
+    </div>
+    <div class="calib-tip">在画面上按顺序点击四个地面角点：左上 → 右上 → 右下 → 左下。世界坐标统一取自 common_ground.json，两台设备用同一份，保证映射到同一个坐标系。</div>
+    <div class="calib-worlds" id="calibWorlds"></div>
+    <div class="calib-step" id="calibStep">正在抓取画面...</div>
+    <div class="calib-stage">
+      <div class="placeholder" id="calibLoading">正在抓取画面...</div>
+      <div class="calib-canvas" id="calibCanvas" hidden>
+        <img id="calibImg" alt="calib frame">
+        <svg id="calibSvg"></svg>
+      </div>
+    </div>
+    <div class="calib-actions">
+      <button class="btn" id="calibUndo">撤销</button>
+      <button class="btn" id="calibReset">重来</button>
+      <button class="btn" id="calibRefresh">重新抓帧</button>
+      <button class="btn primary" id="calibSave" disabled>保存标定</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+<script src="/static/experiment.js"></script>
+</body>
+</html>

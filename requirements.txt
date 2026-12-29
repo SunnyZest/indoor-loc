@@ -1,0 +1,14 @@
+# 本机 D:\miniconda3\envs\yolov8 已全部装好，此文件仅作备查 / 换机复现用。
+# 版本号按本机实测固定，不要用 pip install xxx 装最新版。
+opencv-python==4.9.0.80
+numpy==1.26.4
+ultralytics==8.3.221
+torch==2.5.1
+torchvision==0.20.1
+Pillow==11.3.0
+# 图形化控制台 ui.py 用
+fastapi==0.115.14
+uvicorn==0.34.3
+
+# 地面轨迹和跨视角一对一分配
+scipy==1.13.1

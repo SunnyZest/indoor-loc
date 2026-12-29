@@ -1,0 +1,56 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------- IDE / 编辑器 ----------
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ---------- 运行产物与本地数据（不进版本库） ----------
+runs/
+experiments/
+results.csv
+results.frames.csv
+run_summary.json
+hub_results.csv
+hub_results.frames.csv
+hub_results.fused.csv
+hub_summary.json
+metrics.txt
+*.log
+*.tmp
+
+# ---------- 模型权重（大文件，离线拷贝） ----------
+*.pt
+*.pth
+*.onnx
+
+# ---------- 文档与脚本（本地维护，README 除外） ----------
+*.md
+!README.md
+*.docx
+*.pdf
+*.bat
+
+# ---------- Office 临时文件 ----------
+~$*
+
+# ---------- WorkBuddy 本地记忆 ----------
+.workbuddy-ai/
