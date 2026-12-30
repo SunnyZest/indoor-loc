@@ -109,6 +109,10 @@ def run_loop(dev, src, det, loc, link, stop_event=None, max_frames=0, max_fps=0.
     min_dt = 1.0 / max_fps if max_fps > 0 else 0.0
     last_stat = t0
     last_size = None
+    src_clock = getattr(src, 'clock', None)
+    src_timestamp = getattr(src, 'timestamp', None)
+    has_clock = callable(src_clock)
+    has_timestamp = callable(src_timestamp)
 
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -119,8 +123,8 @@ def run_loop(dev, src, det, loc, link, stop_event=None, max_frames=0, max_fps=0.
             break
         n_frame += 1
 
-        observed_at = time.monotonic()
-        captured = time.time()
+        observed_at = src_clock() if has_clock else time.monotonic()
+        captured = src_timestamp() if has_timestamp else time.time()
         w, h = src.size_of(frame)
         if n_frame == 1 or (w, h) != last_size:
             last_size = (w, h)
@@ -142,9 +146,10 @@ def run_loop(dev, src, det, loc, link, stop_event=None, max_frames=0, max_fps=0.
                  'x': round(r['x'], 2), 'y': round(r['y'], 2),
                  'conf': round(r['conf'], 3), 'track_id': r['track_id'],
                  **{k: round(r[k], 5) for k in ('fx', 'fy', 'vx', 'vy')}} for r in records]
-        # t 用 epoch 秒：跨机器可比，中心站按它做时间窗对齐
+        # t 用 epoch 秒：跨机器可比，中心站按它做时间窗对齐；frame_size 供多视角协方差缩放
         link.send({'type': 'frame', 'dev': dev, 'seq': n_frame,
-                   't': round(captured, 4), 'objs': objs, 'stats': stats})
+                   't': round(captured, 4), 'objs': objs, 'stats': stats,
+                   'frame_size': [int(w), int(h)]})
         n_obj += len(objs)
 
         now = time.perf_counter()
@@ -179,13 +184,22 @@ def main():
     p.add_argument('--dev', required=True, help='设备名，例如 cam-A')
     p.add_argument('--hub', default='127.0.0.1:%d' % protocol.DEFAULT_PORT)
     p.add_argument('--source', default=str(config.CAM_INDEX))
+    p.add_argument('--camera', default=config.CAMERA_FILE,
+                   help='相机内参/畸变文件（默认 camera.json；none 表示不启用去畸变）')
+    p.add_argument('--source-fps', type=float, default=30.0,
+                   help='图像序列回放的媒体帧率（仅 --source 为图片目录时生效）')
     p.add_argument('--calib', default=config.CALIB_FILE)
     p.add_argument('--weights', default=config.WEIGHTS)
+    p.add_argument('--foot-mode', choices=['box', 'pose', 'auto'], default=config.FOOT_MODE,
+                   help='落脚点来源：box 框底中点；pose 强制姿态关键点；auto 有姿态权重则用姿态')
+    p.add_argument('--pose-weights', default=config.POSE_WEIGHTS,
+                   help='YOLOv8-pose 权重路径（如 yolov8n-pose.pt）')
     p.add_argument('--width', type=int, default=config.CAM_WIDTH)
     p.add_argument('--height', type=int, default=config.CAM_HEIGHT)
     p.add_argument('--imgsz', type=int, default=config.IMGSZ)
     p.add_argument('--conf', type=float, default=config.CONF_THRES)
-    p.add_argument('--min-box-h', type=float, default=config.MIN_BOX_H)
+    p.add_argument('--min-box-h', type=float, default=config.MIN_BOX_H,
+                   help='最小框高（1080P 基准，运行时会按实际帧高自动缩放）')
     p.add_argument('--device', default=None, help='推理设备，0 表示第一块 GPU')
     p.add_argument('--max-frames', type=int, default=0)
     p.add_argument('--max-fps', type=float, default=0, help='限速，回放视频时模拟实时')
@@ -211,9 +225,11 @@ def main():
         return 2
 
     det = PersonDetector(weights=args.weights, imgsz=args.imgsz, conf=args.conf,
-                         min_box_h=args.min_box_h, device=args.device)
+                         min_box_h=args.min_box_h, device=args.device,
+                         foot_mode=args.foot_mode, pose_weights=args.pose_weights)
     try:
-        src = FrameSource(args.source, args.width, args.height)
+        src = FrameSource(args.source, args.width, args.height,
+                          fps=args.source_fps, camera_file=args.camera)
     except Exception as e:
         print('[ERROR] 打不开视频源 %s: %s' % (args.source, e))
         print('        摄像头被占用就关掉微信/腾讯会议；序号不对就试 --source 1')
@@ -229,13 +245,17 @@ def main():
         'dev': args.dev,
         'world_hash': protocol.world_hash(wpts) if len(wpts) == 4 else None,
         'corners_world': wpts.tolist() if len(wpts) else [],
+        'corners_pixel': loc.corners_pixel.tolist() if len(loc.corners_pixel) else [],
+        'H': loc.H.tolist(),
         'image_size': list(loc.image_size),
+        'foot_mode': getattr(det, 'foot_mode', 'box'),
+        'foot_pixel_sigma': getattr(det, 'foot_pixel_sigma', config.FOOT_PIXEL_SIGMA_PX),
         'calib': args.calib,
         'thumb': bool(args.thumb),
     })
 
-    print('[init] dev=%s source=%s device=%s  (标定=%s)'
-          % (args.dev, args.source, det.device, args.calib))
+    print('[init] dev=%s source=%s device=%s foot=%s  (标定=%s)'
+          % (args.dev, args.source, det.device, getattr(det, 'foot_mode', 'box'), args.calib))
     det.warmup(3)
 
     t0 = time.perf_counter()

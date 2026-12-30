@@ -31,7 +31,15 @@ def parse_args():
     p = argparse.ArgumentParser(description='室内人员检测与地面坐标定位')
     p.add_argument('--source', default=str(config.CAM_INDEX),
                    help='摄像头序号 / 视频文件 / 图像序列目录')
+    p.add_argument('--source-fps', type=float, default=30.0,
+                   help='图像序列回放的媒体帧率（仅 --source 为图片目录时生效）')
+    p.add_argument('--camera', default=config.CAMERA_FILE,
+                   help='相机内参/畸变文件（默认 camera.json；none 表示不启用去畸变）')
     p.add_argument('--weights', default=config.WEIGHTS)
+    p.add_argument('--foot-mode', choices=['box', 'pose', 'auto'], default=config.FOOT_MODE,
+                   help='落脚点来源：box 框底中点；pose 强制姿态关键点；auto 有姿态权重则用姿态')
+    p.add_argument('--pose-weights', default=config.POSE_WEIGHTS,
+                   help='YOLOv8-pose 权重路径（如 yolov8n-pose.pt）')
     p.add_argument('--calib', default=config.CALIB_FILE)
     p.add_argument('--out', default=config.RESULT_CSV)
     p.add_argument('--summary', default=config.SUMMARY_JSON)
@@ -39,7 +47,8 @@ def parse_args():
     p.add_argument('--height', type=int, default=config.CAM_HEIGHT)
     p.add_argument('--imgsz', type=int, default=config.IMGSZ)
     p.add_argument('--conf', type=float, default=config.CONF_THRES)
-    p.add_argument('--min-box-h', type=float, default=config.MIN_BOX_H)
+    p.add_argument('--min-box-h', type=float, default=config.MIN_BOX_H,
+                   help='最小框高（1080P 基准，运行时会按实际帧高自动缩放）')
     p.add_argument('--device', default=None, help='0 表示第一块 GPU，cpu 表示只用 CPU')
     p.add_argument('--max-frames', type=int, default=0, help='0 表示不限')
     p.add_argument('--warmup', type=int, default=3, help='预热帧数，不计入帧率')
@@ -51,16 +60,19 @@ def parse_args():
 def main():
     args = parse_args()
 
-    src = FrameSource(args.source, args.width, args.height)
+    src = FrameSource(args.source, args.width, args.height,
+                      fps=args.source_fps, camera_file=args.camera)
     det = PersonDetector(weights=args.weights, imgsz=args.imgsz, conf=args.conf,
-                         min_box_h=args.min_box_h, device=args.device)
+                         min_box_h=args.min_box_h, device=args.device,
+                         foot_mode=args.foot_mode, pose_weights=args.pose_weights)
     loc = Locator(args.calib)
     log = FrameLog(args.out, args.summary)
     writer = ResultWriter(args.out)
 
     print('[init] source=%s kind=%s size=%s' % (args.source, src.kind, src.actual_size))
-    print('[init] device=%s half=%s imgsz=%d conf=%.2f min_box_h=%d'
-          % (det.device, det.half, det.imgsz, det.conf, det.min_box_h))
+    print('[init] device=%s half=%s imgsz=%d conf=%.2f min_box_h=%d foot=%s'
+          % (det.device, det.half, det.imgsz, det.conf, det.min_box_h,
+             getattr(det, 'foot_mode', 'box')))
 
     det.warmup(args.warmup)
 
@@ -98,7 +110,7 @@ def main():
             t0 = time.perf_counter()
             boxes = det.detect(frame)
             records, drops = loc.project_boxes(boxes)
-            track_frame(tracker, timestamp, det, loc, records)
+            track_frame(tracker, src.clock(), det, loc, records)
             stats = {**det.last_stats, **drops}
             t_proc += time.perf_counter() - t0
 
@@ -154,6 +166,9 @@ def main():
         'fps_end_to_end': round(fps_loop, 2),
         'frame_size': list(src.actual_size) if src.actual_size else None,
         'device': str(det.device),
+        'foot_mode': getattr(det, 'foot_mode', 'box'),
+        'foot_pixel_sigma': getattr(det, 'foot_pixel_sigma', config.FOOT_PIXEL_SIGMA_PX),
+        'timestamp_mode': 'epoch' if src.kind == 'camera' else 'media_seconds',
         'conf': det.conf,
         'min_box_h': det.min_box_h,
         'show': not args.no_show,

@@ -46,6 +46,16 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, 'web')
 
 
+class LocalLink:
+    """本机模式占位连接：不连中心站，只保留本机画面、CSV 与九点评测。"""
+
+    def send(self, msg):
+        return True
+
+    def close(self):
+        pass
+
+
 def probe(host, port, timeout=1.0):
     """探测端口是否可连。"""
     try:
@@ -145,7 +155,9 @@ class Console:
     def start_device(self, hub_addr=None):
         if self.device_running():
             return True, '设备已在运行'
-        if self.role == 'hub':
+        if getattr(self.args, 'local', False):
+            hub_addr = 'local'
+        elif self.role == 'hub':
             if not self.hub_running() and not self.hub_online():
                 return False, '请先启动 hub'
             hub_addr = '127.0.0.1:%d' % self.args.hub_port
@@ -232,7 +244,8 @@ class Console:
             return jpg
         if jpg is not None:
             return jpg
-        src = FrameSource(self.args.source, self.args.width, self.args.height)
+        src = FrameSource(self.args.source, self.args.width, self.args.height,
+                          fps=self.args.source_fps, camera_file=self.args.camera)
         frame = None
         try:
             for _ in range(5):
@@ -246,7 +259,7 @@ class Console:
         ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         return buf.tobytes() if ok else None
 
-    def calib_save(self, points):
+    def calib_save(self, points, roi_full=False):
         if not isinstance(points, list) or len(points) != 4:
             return False, '需要正好 4 个点', None
         try:
@@ -281,7 +294,15 @@ class Console:
         if area < 0.01 * size[0] * size[1]:
             return False, '四个点围成的区域太小或共线，请重新点选（按左上→右上→右下→左下）', None
 
-        c = calib_mod.solve(pixel_pts, world_pts)
+        roi_poly, roi_source = None, 'calib'
+        if roi_full:
+            roi_poly = [[0.0, 0.0], [float(size[0]), 0.0],
+                        [float(size[0]), float(size[1])], [0.0, float(size[1])]]
+            roi_source = 'full'
+        try:
+            c = calib_mod.solve(pixel_pts, world_pts, roi_polygon=roi_poly, roi_source=roi_source)
+        except ValueError as e:
+            return False, str(e), None
         try:
             calib_mod.save(c, self.calib_path, size)
         except Exception as e:
@@ -296,6 +317,7 @@ class Console:
             'world_hash': c['world_hash'],
             'calib': self.calib_path,
             'image_size': list(size),
+            'roi_source': c.get('roi_source', roi_source),
             'device_stopped': was_running,
         }
 
@@ -310,16 +332,25 @@ class Console:
             loc = Locator(self.calib_path)
             det = PersonDetector(weights=self.args.weights, imgsz=self.args.imgsz,
                                  conf=self.args.conf, min_box_h=self.args.min_box_h,
-                                 device=self.args.device)
-            src = FrameSource(self.args.source, self.args.width, self.args.height)
-            link = HubLink(hub_addr, retry_seconds=3)
+                                 device=self.args.device, foot_mode=self.args.foot_mode,
+                                 pose_weights=self.args.pose_weights)
+            src = FrameSource(self.args.source, self.args.width, self.args.height,
+                              fps=self.args.source_fps, camera_file=self.args.camera)
+            if getattr(self.args, 'local', False):
+                link = LocalLink()
+            else:
+                link = HubLink(hub_addr, retry_seconds=3)
 
             wpts = loc.corners_world if len(loc.corners_world) else []
             link.send({
                 'type': 'hello', 'dev': self.dev,
                 'world_hash': protocol.world_hash(wpts) if len(wpts) == 4 else None,
                 'corners_world': wpts.tolist() if len(wpts) else [],
+                'corners_pixel': loc.corners_pixel.tolist() if len(loc.corners_pixel) else [],
+                'H': loc.H.tolist(),
                 'image_size': list(loc.image_size),
+                'foot_mode': getattr(det, 'foot_mode', 'box'),
+                'foot_pixel_sigma': getattr(det, 'foot_pixel_sigma', config.FOOT_PIXEL_SIGMA_PX),
                 'calib': self.calib_path, 'thumb': True,
             })
             det.warmup(3)
@@ -332,7 +363,8 @@ class Console:
             self.experiment.connect(dict(world=loc.corners_world.tolist(), H=loc.H.tolist(),
                                          image_size=list(loc.image_size), conf=det.conf,
                                          min_box_h=det.min_box_h, imgsz=det.imgsz,
-                                         weights=os.path.basename(self.args.weights)))
+                                         weights=os.path.basename(self.args.weights),
+                                         foot_mode=getattr(det, 'foot_mode', 'box')))
             run_loop(self.dev, src, det, loc, link, stop_event=self.dev_stop,
                      max_fps=self.args.max_fps, thumb=True, thumb_every=3,
                      on_frame=on_frame, on_observation=self.experiment.feed, tracker=tracker)
@@ -404,6 +436,7 @@ class DeviceStartBody(BaseModel):
 
 class CalibSaveBody(BaseModel):
     points: list
+    roi_full: bool = False
 
 
 def create_app(console):
@@ -495,7 +528,7 @@ def create_app(console):
 
     @app.post('/api/calib/save')
     def api_calib_save(body: CalibSaveBody):
-        ok, msg, data = console.calib_save(body.points)
+        ok, msg, data = console.calib_save(body.points, body.roi_full)
         out = {'ok': ok, 'msg': msg}
         if data:
             out.update(data)
@@ -633,12 +666,22 @@ def main():
                    help='摄像头序号 / 视频文件 / 图像序列目录')
     p.add_argument('--calib', default=None, help='默认 calib_<dev>.json')
     p.add_argument('--weights', default=config.WEIGHTS)
+    p.add_argument('--foot-mode', choices=['box', 'pose', 'auto'], default=config.FOOT_MODE,
+                   help='落脚点来源：box 框底中点；pose 强制姿态关键点；auto 有姿态权重则用姿态')
+    p.add_argument('--pose-weights', default=config.POSE_WEIGHTS,
+                   help='YOLOv8-pose 权重路径（如 yolov8n-pose.pt）')
     p.add_argument('--width', type=int, default=config.CAM_WIDTH)
     p.add_argument('--height', type=int, default=config.CAM_HEIGHT)
     p.add_argument('--imgsz', type=int, default=config.IMGSZ)
     p.add_argument('--conf', type=float, default=config.CONF_THRES)
     p.add_argument('--min-box-h', type=float, default=config.MIN_BOX_H)
     p.add_argument('--device', default=None, help='推理设备，0 表示第一块 GPU')
+    p.add_argument('--camera', default=config.CAMERA_FILE,
+                   help='相机内参/畸变文件（默认 camera.json；none 表示不启用去畸变）')
+    p.add_argument('--source-fps', type=float, default=30.0,
+                   help='图像序列回放帧率（仅 --source 为图片目录时生效）')
+    p.add_argument('--local', action='store_true',
+                   help='单机模式：不连接中心站，只做本机监控与九点评测')
     p.add_argument('--max-fps', type=float, default=0, help='限速，0 表示不限')
     p.add_argument('--port', type=int, default=8080, help='网页端口（被占用时自动顺延到下一个）')
     p.add_argument('--host', default='127.0.0.1', help='监听地址，0.0.0.0 允许局域网访问')

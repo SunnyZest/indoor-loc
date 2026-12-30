@@ -141,13 +141,14 @@ async function refreshHub() {
   $('fusedFile').hidden = !s.has_fused;
   const chips = $('globalTargets');
   chips.replaceChildren();
-  const names = {single:'单路', dual:'双路', predicted:'预测'};
+  const names = {single:'单路', dual:'双路', multi:'多路', predicted:'预测'};
   if (fusion) {
     const counts = fusion.counts;
     const measured = fusion.targets.filter(r => r.kind !== 'predicted').length;
     $('fusionInfo').textContent = fusion.reason || ('当前实测 ' + measured +
-      ' 人 · 累计双路 ' + (counts.dual || 0) + ' 条 · 单路 ' + (counts.single || 0) +
-      ' 条 · 预测 ' + (counts.predicted || 0) + ' 条 · 迟到帧 ' + (counts.late_frames || 0));
+      ' 人 · 累计双路 ' + (counts.dual || 0) + ' 条 · 多路 ' + (counts.multi || 0) +
+      ' 条 · 单路 ' + (counts.single || 0) + ' 条 · 预测 ' + (counts.predicted || 0) +
+      ' 条 · 迟到帧 ' + (counts.late_frames || 0));
     for (const r of fusion.targets) {
       const chip = document.createElement('span');
       chip.className = 'badge ' + (r.kind === 'dual' ? 'ok' : r.kind);
@@ -320,6 +321,7 @@ function drawCalib() {
 
 async function openCalib() {
   $('calibModal').hidden = false;
+  $('calibRoiFull').checked = false;
   let info = { shared: [], shared_file: 'common_ground.json' };
   try {
     info = await (await fetch('/api/calib/info')).json();
@@ -387,13 +389,14 @@ $('calibReset').onclick = () => {
 $('calibSave').onclick = async () => {
   if (calibPts.length !== 4) return;
   $('calibSave').disabled = true;
-  const r = await api('/api/calib/save', { points: calibPts });
+  const r = await api('/api/calib/save', { points: calibPts, roi_full: $('calibRoiFull').checked });
   const step = $('calibStep');
   if (r.ok) {
     step.className = 'calib-step ok';
-    step.textContent = '标定已保存：world_hash ' + r.world_hash + '。' +
+    step.textContent = '标定已保存：world_hash ' + r.world_hash + '，有效区域：' +
+      (r.roi_source === 'full' ? '整幅画面' : '标定四角') + '。' +
       (r.device_stopped ? '设备已停止，请重新启动。' : '请点击启动设备。') +
-      ' 注：四点闭合误差数学上恒为 0，实际精度请用已知点校验工具验证。';
+      ' 注：四点内样本残差恒近零，不构成精度依据；实际精度请用留出点、已知点校验或九点实验验证。';
     refresh();
   } else {
     step.className = 'calib-step err';

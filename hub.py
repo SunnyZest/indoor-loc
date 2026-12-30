@@ -287,9 +287,16 @@ def client_thread(conn, addr, hub):
             if not chunk:
                 break
             buf += chunk
+            if len(buf) > protocol.MAX_LINE_BYTES and b'\n' not in buf:
+                print('[warn] message from %s exceeds %d bytes, connection closed'
+                      % (addr[0], protocol.MAX_LINE_BYTES))
+                break
             while b'\n' in buf:
                 line, buf = buf.split(b'\n', 1)
                 if not line.strip():
+                    continue
+                if len(line) > protocol.MAX_LINE_BYTES:
+                    print('[warn] oversized message from %s ignored' % addr[0])
                     continue
                 try:
                     msg = protocol.decode(line)

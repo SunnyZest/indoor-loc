@@ -180,7 +180,7 @@
         </div>
       </div>
       <div class="hub-devices">
-        <div class="sub-head">两路设备画面</div>
+        <div class="sub-head">各路设备画面</div>
         <div class="device-grid" id="deviceGrid">
           <div class="muted small" id="deviceEmpty">hub 未运行</div>
         </div>
@@ -197,6 +197,7 @@
     </div>
     <div class="calib-tip">在画面上按顺序点击四个地面角点：左上 → 右上 → 右下 → 左下。世界坐标统一取自 common_ground.json，两台设备用同一份，保证映射到同一个坐标系。</div>
     <div class="calib-worlds" id="calibWorlds"></div>
+    <label class="calib-roi"><input type="checkbox" id="calibRoiFull"> 有效区域使用整幅画面（不限于标定四角，适合靠近画面边缘的目标）</label>
     <div class="calib-step" id="calibStep">正在抓取画面...</div>
     <div class="calib-stage">
       <div class="placeholder" id="calibLoading">正在抓取画面...</div>

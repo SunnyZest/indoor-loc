@@ -5,14 +5,23 @@ WEIGHTS = 'yolov8n.pt'      # 本地权重路径；找不到时 ultralytics 会�
 IMGSZ = 640                 # 送进模型的输入边长，1080P 原图缩到 640 再推理
 CONF_THRES = 0.4            # 置信度下限，低于此值丢弃
 NMS_IOU = 0.45              # NMS 的 IoU 阈值，用推理库内置实现，不单独调参
-MIN_BOX_H = 40              # 检测框最小高度（像素）；过远的框落脚点误差会被放大
+MIN_BOX_H = 40              # 检测框最小高度（像素，按 1080P 标定）；运行时会按帧高自动缩放
+MIN_BOX_H_REF_H = 1080      # MIN_BOX_H 对应的参考帧高
 CLASS_PERSON = 0            # COCO 里 person 的类别号
+
+# ---------- 脚部关键点（可选） ----------
+FOOT_MODE = 'auto'          # box=框底中点；pose=强制姿态模型；auto=有模型用姿态、无模型回退框底
+POSE_WEIGHTS = 'yolov8n-pose.pt'  # 本地姿态权重；auto 模式下文件不存在会自动回退框底中点
+POSE_KP_CONF = 0.25         # 脚踝关键点置信度下限
+POSE_MATCH_IOU = 0.50       # 姿态检测框与普通检测框按 IoU 一对一匹配的门限
 
 # ---------- M1 采集 ----------
 CAM_INDEX = 0
 CAM_WIDTH = 1920
 CAM_HEIGHT = 1080
 CAM_MJPEG = True            # 摄像头走 MJPG 四字符码，否则很多机器 1080P 只能跑 5fps
+CAMERA_FILE = 'camera.json' # 可选：tools/camera_calib.py 生成的内参/畸变文件；不存在则不做去畸变
+CAMERA_ALPHA = 0.0          # 去畸变时保留画面的比例，0 表示裁掉黑边、保留有效像素
 
 # ---------- 输出 ----------
 CALIB_FILE = 'calibration.json'
@@ -29,3 +38,12 @@ ACCEL_NOISE = 2.0
 FUSION_GATE = 0.50
 PAIR_SKEW = 0.080
 PAIR_WAIT = 0.16       # 本机等待乱序包的时长
+MAX_VIEWS = 4          # 支持同时融合的最大相机路数（默认 4，原来固定 2）
+# ---------- 多视角几何融合：像素误差经单应雅可比传播为地面协方差 ----------
+FOOT_PIXEL_SIGMA_PX = 4.0   # 落脚点像素测量标准差（像素）；姿态关键点可单独覆盖
+POSE_PIXEL_SIGMA_PX = 3.0   # 使用脚部关键点时的像素标准差
+CALIB_SIGMA_M = 0.08        # 单应标定系统误差标准差（米）
+FUSION_MIN_SIGMA_M = 0.03   # 融合协方差特征值下限，防止数值退化
+FUSION_MAX_SIGMA_M = 1.5    # 融合协方差特征值上限，防止远处/异常几何权重爆炸
+MAHALANOBIS_GATE = 13.8     # 2 自由度卡方 99.9% 门限（约 3.7 sigma）
+FUSION_FALLBACK_SIGMA_M = 0.15  # 无单应/无像素坐标时的各向同性观测标准差（米）

@@ -18,6 +18,7 @@ import os
 import time
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 import config
 
@@ -150,6 +151,18 @@ def iou(a, b):
     return inter / (area_a + area_b - inter)
 
 
+def match_detections(gts, dets, iou_thres):
+    """一对一最大匹配：只在 IoU 达标的边上做匈牙利分配，返回命中数。"""
+    if not gts or not dets:
+        return 0
+    mat = np.array([[iou(g, d) for d in dets] for g in gts], dtype=float)
+    if mat.size == 0:
+        return 0
+    cost = np.where(mat >= iou_thres, -mat, 1e6)
+    rows, cols = linear_sum_assignment(cost)
+    return int(sum(1 for r, c in zip(rows, cols) if mat[r, c] >= iou_thres))
+
+
 def load_mot_gt(path, min_visibility=0.0):
     """MOT 标注格式：frame,id,left,top,w,h,conf,cls,visibility"""
     gt = {}
@@ -179,7 +192,11 @@ def cmd_recall(args):
     if not gt:
         raise SystemExit('没有读到标注: %s' % args.gt)
 
-    src = FrameSource(args.seq)
+    # MOT17 等序列目录通常形如 <seq>/img1 与 <seq>/gt/gt.txt；同时兼容直接传 img1 目录
+    img_dir = args.seq
+    if os.path.isdir(args.seq) and os.path.isdir(os.path.join(args.seq, 'img1')):
+        img_dir = os.path.join(args.seq, 'img1')
+    src = FrameSource(img_dir, camera_file=getattr(args, 'camera', config.CAMERA_FILE))
     det = PersonDetector(weights=args.weights, imgsz=args.imgsz, conf=args.conf,
                          min_box_h=args.min_box_h, device=args.device)
     det.warmup(3)
@@ -201,36 +218,30 @@ def cmd_recall(args):
         n_det += len(dets)
         n_gt += len(gts)
 
-        used = set()
-        for g in gts:
-            best_i, best_v = -1, 0.0
-            for i, d in enumerate(dets):
-                if i in used:
-                    continue
-                v = iou(g, d)
-                if v > best_v:
-                    best_i, best_v = i, v
-            if best_v >= args.iou_thres:
-                used.add(best_i)
-                n_hit += 1
+        n_hit += match_detections(gts, dets, args.iou_thres)
 
         if args.max_frames and frame_no >= args.max_frames:
             break
 
     src.release()
     recall = n_hit / float(n_gt) if n_gt else 0.0
+    precision = n_hit / float(n_det) if n_det else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
     fps = frame_no / t_proc if t_proc > 0 else 0.0
     text = '\n'.join([
         '',
-        '== 检测召回率 ==',
+        '== 检测指标（召回率 / 精确率 / F1） ==',
         '序列      = %s' % args.seq,
         '帧数      = %d' % frame_no,
         '真值框数  = %d' % n_gt,
         '命中数    = %d' % n_hit,
-        '检出框数  = %d（多检 %d）' % (n_det, max(0, n_det - n_hit)),
+        '检出框数  = %d（命中 %d，误检 %d）' % (n_det, n_hit, max(0, n_det - n_hit)),
+        '漏检数    = %d' % max(0, n_gt - n_hit),
+        '精确率    = %.4f' % precision,
         '召回率    = %.4f' % recall,
+        'F1        = %.4f' % f1,
         '处理帧率  = %.2f FPS' % fps,
-        '判定：%s（要求 >= %.2f）' % ('PASS' if recall >= args.threshold else 'FAIL', args.threshold),
+        '判定：%s（召回率要求 >= %.2f）' % ('PASS' if recall >= args.threshold else 'FAIL', args.threshold),
     ])
     print(text)
     append_report(args.report, text)
@@ -287,6 +298,8 @@ def main():
     b.add_argument('--conf', type=float, default=config.CONF_THRES)
     b.add_argument('--min-box-h', type=float, default=config.MIN_BOX_H)
     b.add_argument('--device', default=None)
+    b.add_argument('--camera', default=config.CAMERA_FILE,
+                   help='相机内参/畸变文件（默认 camera.json；none 表示不启用去畸变）')
     b.add_argument('--iou-thres', type=float, default=0.5)
     b.add_argument('--min-visibility', type=float, default=0.0)
     b.add_argument('--max-frames', type=int, default=0)

@@ -20,7 +20,12 @@ class Locator:
             calib = json.load(f)
 
         self.H = np.array(calib['H'], dtype=np.float64)
-        self.valid_polygon = np.array(calib['valid_polygon'], dtype=np.float32)
+        # valid_polygon 是独立的有效区域 ROI（可能来自整幅画面/自定义多边形/标定四角）
+        poly = calib.get('valid_polygon')
+        if not poly:
+            poly = calib.get('corners_pixel', [])
+        self.valid_polygon = np.array(poly, dtype=np.float32)
+        self.roi_source = calib.get('roi_source', 'calib')
         self.image_size = tuple(calib.get('image_size', (0, 0)))
         self.corners_pixel = np.array(calib.get('corners_pixel', []), dtype=np.float64)
         self.corners_world = np.array(calib.get('corners_world', []), dtype=np.float64)
@@ -51,7 +56,11 @@ class Locator:
 
     @staticmethod
     def foot_point(box):
-        """框底边中点，即目标与地面的接触点。不要用框中心。"""
+        """落脚点：优先用姿态关键点给出的脚部位置，否则用框底边中点。"""
+        u = getattr(box, 'foot_u', None)
+        v = getattr(box, 'foot_v', None)
+        if u is not None and v is not None and np.isfinite([u, v]).all():
+            return float(u), float(v)
         return (box.x1 + box.x2) / 2.0, box.y2
 
     def to_world(self, u, v):
@@ -62,7 +71,7 @@ class Locator:
         return float(p[0] / p[2]), float(p[1] / p[2])
 
     def in_region(self, u, v):
-        """有效区域判定，用标定四点围成的四边形。"""
+        """有效区域判定，使用标定文件里的 valid_polygon（独立 ROI，缺省为标定四点）。"""
         if len(self.valid_polygon) < 3:
             return True
         d = cv2.pointPolygonTest(self.valid_polygon,

@@ -96,9 +96,19 @@ def check_calib(path):
     err = c.get('check_mean_error_m')
     print('%s image_size=%s' % (OK, c.get('image_size')))
     print('%s world_hash=%s' % (OK if wh else WARN, wh or '缺失（多设备必须重标）'))
+    print('%s 有效区 ROI source=%s' % (OK, c.get('roi_source', 'calib')))
     if err is not None:
-        flag = OK if err <= 0.05 else WARN
-        print('%s 标定闭合误差 %.4f m%s' % (flag, err, '' if err <= 0.05 else '，偏大，建议重标'))
+        # 四点单应的内样本残差恒近零，不能作为精度结论
+        print('[INFO] 四点内样本残差 %.4f m（仅校验求解方向，不代表实际精度）' % err)
+    if c.get('holdout_error_m'):
+        hm = c.get('holdout_mean_error_m')
+        flag = OK if hm is not None and hm <= 0.05 else WARN
+        print('%s 留出点平均误差 %.4f m，最大 %.4f m（n=%d）%s'
+              % (flag, hm, c.get('holdout_max_error_m', float('nan')),
+                 len(c['holdout_error_m']), '' if flag == OK else '，偏大，建议重标或做九点验证'))
+    else:
+        print('%s 缺少留出点验证数据；请用 --points 追加未参与拟合的点，或运行九点实验/check_known_point'
+              % WARN)
     return bool(wh)
 
 
