@@ -22,6 +22,28 @@ python -c "from scipy.optimize import linear_sum_assignment; import fastapi, uvi
 
 权重默认读取项目根目录的 `yolov8n.pt`。如果缺失，把 YOLOv8n 权重放到项目根目录，或修改 `config.py` 里的 `WEIGHTS`。**不要**让它自动联网下载。
 
+### 0.1 需要自行下载或本地生成的文件（不在仓库内）
+
+仓库只包含代码和配置，以下大文件/本机产物需要自己准备：
+
+| 文件 | 必需性 | 获取方式 |
+|---|---|---|
+| `yolov8n.pt` | **必需**（人员检测） | 手动下载后放到项目根目录；约 6.5 MB，`.gitignore` 已忽略 `*.pt`，不会进 Git |
+| `yolov8n-pose.pt` | **可选**（脚部关键点） | 手动下载后放到项目根目录；约 6.6 MB。缺失时 `--foot-mode auto` 自动回退框底中点；`--foot-mode pose` 强制需要 |
+| `camera.json` | **可选**（镜头去畸变） | 本地运行 `python tools/camera_calib.py --source 0 --pattern 9x6 --square 0.025` 实拍棋盘格生成；不存在则不做去畸变；生成后需重做地面标定 |
+| `calib_cam-*.json` / `calibration.json` | 本地标定产物 | 用 `calib.py` 或网页「场地标定」生成；仓库自带旧示例仅用于演示，多机须用 `--shared common_ground.json` 重标并保证 `world_hash` 一致 |
+| `common_ground.json` | 仓库已含 | 多机共享地面坐标系；场地尺寸/角点不同时自行修改后重新标定 |
+| 带标注数据集（CAVIAR / PETS2009 / MOT17 / CrowdHuman） | 仅验证召回率时需要 | 从 OpenDataLab 或各数据集官网自行下载，运行系统本身不需要 |
+
+两个 `.pt` 权重可直接用浏览器下载，或在项目根目录执行（GitHub 直连慢时可走代理）：
+
+```bash
+curl -L -o yolov8n.pt      https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt
+curl -L -o yolov8n-pose.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n-pose.pt
+```
+
+下载后确认文件在项目根目录（与 `main.py`、`config.py` 同级）；也可通过 `--weights` / `--pose-weights` 指定其他路径。
+
 ## 1. 五分钟跑通
 
 ```bash
@@ -360,7 +382,8 @@ indoor-loc/
 ├── web/                 控制台前端（index.html / style.css / app.js / experiment.js）
 ├── common_ground.json   公共地面控制点（多设备必用）
 ├── groundtruth.example.csv   9 个控制点真值模板
-├── yolov8n.pt           YOLOv8n 权重（离线可用，不用联网下）
+├── yolov8n.pt           YOLOv8n 检测权重（需自行下载，仓库不含）
+├── yolov8n-pose.pt      可选：YOLOv8-pose 脚部关键点权重（需自行下载，仓库不含）
 ├── requirements.txt     依赖版本清单
 ├── DEPLOY_TWO_LAPTOPS.md         最新双机部署步骤（以此文件为准）
 ├── tests/               离线回归测试（unittest，不依赖摄像头）
