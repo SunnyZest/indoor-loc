@@ -82,7 +82,7 @@ class HubLink:
                 self.sock = None
 
 
-def make_thumbnail(frame, width=320, quality=60):
+def make_thumbnail(frame, width=384, quality=68):
     h, w = frame.shape[:2]
     thumb = cv2.resize(frame, (width, int(h * width / float(w))), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode('.jpg', thumb, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
@@ -134,9 +134,10 @@ def run_loop(dev, src, det, loc, link, stop_event=None, max_frames=0, max_fps=0.
                 print('[warn] frame %dx%d != calib %s, scaled %.3f/%.3f'
                       % (w, h, loc.image_size, sx, sy))
 
+        ignore_roi = bool(no_region() if callable(no_region) else no_region)
         boxes = det.detect(frame)
-        records, drops = loc.project_boxes(boxes, no_region)
-        track_frame(tracker, observed_at, det, loc, records, no_region)
+        records, drops = loc.project_boxes(boxes, ignore_roi)
+        track_frame(tracker, observed_at, det, loc, records, ignore_roi)
         stats = {**det.last_stats, **drops}
 
         if on_observation is not None:

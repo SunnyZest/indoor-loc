@@ -87,6 +87,81 @@ def ankle_foot_point(keypoints_xy, keypoints_conf=None, kp_conf=config.POSE_KP_C
     return (x1 * c1 + x2 * c2) / w, (y1 * c1 + y2 * c2) / w
 
 
+def refine_box_foot_point(box, keypoints_xy, keypoints_conf=None,
+                          kp_conf=config.POSE_KP_CONF, img_w=0, img_h=0):
+    """结合检测框几何修正姿态落脚点，解决斜视角迈步悬空脚上漂与脚踝-鞋底高度差。
+
+    1. 剔除落在检测框上半部（< POSE_MIN_Y_RATIO）的异常脚踝点（半身截断时常见膝/髋误配）；
+    2. 迈步时双脚纵向距离拉开，取图像下方（v 更大）的触地支撑脚，避免与悬空摆动脚取平均导致点漂在小腿上；
+    3. COCO 脚踝关键点位于外踝关节，距鞋底触地平面存在高度差，按全身/上沿截断框做鞋底下移补偿。
+    """
+    try:
+        pts = np.asarray(keypoints_xy, dtype=np.float64).reshape(-1, 2)
+    except Exception:
+        return None
+    if pts.shape[0] <= max(ANKLE_LEFT, ANKLE_RIGHT):
+        return None
+    if keypoints_conf is None:
+        conf = np.ones(pts.shape[0], dtype=np.float64)
+    else:
+        try:
+            conf = np.asarray(keypoints_conf, dtype=np.float64).reshape(-1)
+        except Exception:
+            conf = np.ones(pts.shape[0], dtype=np.float64)
+        if conf.shape[0] < pts.shape[0]:
+            conf = np.concatenate([conf, np.ones(pts.shape[0] - conf.shape[0])])
+
+    bx1, by1, bx2, by2 = float(box.x1), float(box.y1), float(box.x2), float(box.y2)
+    bw = max(1.0, bx2 - bx1)
+    bh = max(1.0, by2 - by1)
+    min_y = by1 + float(getattr(config, 'POSE_MIN_Y_RATIO', 0.45)) * bh
+    max_y = by2 + 0.12 * bh
+    min_x = bx1 - 0.18 * bw
+    max_x = bx2 + 0.18 * bw
+
+    valid = []
+    for idx in (ANKLE_LEFT, ANKLE_RIGHT):
+        x, y = pts[idx]
+        c = float(conf[idx])
+        if not np.isfinite([x, y, c]).all() or c < kp_conf:
+            continue
+        if x == 0.0 and y == 0.0:
+            continue
+        if img_w and img_h and not (0.0 <= x <= img_w and 0.0 <= y <= img_h):
+            continue
+        if not (min_x <= x <= max_x and min_y <= y <= max_y):
+            continue
+        valid.append((float(x), float(y), c))
+
+    if not valid:
+        return None
+    if len(valid) == 1:
+        u, v = valid[0][0], valid[0][1]
+    else:
+        # 按图像纵向排序：y 更大的一侧更靠近地面（迈步时的支撑脚）
+        hi, lo = (valid[0], valid[1]) if valid[0][1] <= valid[1][1] else (valid[1], valid[0])
+        stride_px = max(12.0, float(getattr(config, 'POSE_STRIDE_RATIO', 0.08)) * bh)
+        if lo[1] - hi[1] > stride_px:
+            w_lo, w_hi = lo[2] * 0.85, hi[2] * 0.15
+            u = (lo[0] * w_lo + hi[0] * w_hi) / max(w_lo + w_hi, 1e-6)
+            v = lo[1]
+        else:
+            w = hi[2] + lo[2]
+            u = (hi[0] * hi[2] + lo[0] * lo[2]) / w if w > 0 else (hi[0] + lo[0]) / 2.0
+            v = (hi[1] * hi[2] + lo[1] * lo[2]) / w if w > 0 else (hi[1] + lo[1]) / 2.0
+
+    # 脚踝关节 -> 鞋底触地面下移补偿（不超过检测框底边 by2）
+    if v < by2:
+        if by1 <= 12.0:
+            # 画面上沿截断（俯拍仅见腿部）：框底紧贴鞋底，补偿比例更大
+            shift = float(getattr(config, 'POSE_TOP_CLIP_SOLE_OFFSET', 0.08)) * bh
+            v = min(by2, max(v + shift, by2 - 0.05 * bh))
+        else:
+            shift = float(getattr(config, 'POSE_SOLE_OFFSET', 0.045)) * bh
+            v = min(by2, v + shift)
+    return float(u), float(v)
+
+
 def match_feet(boxes, pose_dets, iou_thres=config.POSE_MATCH_IOU):
     """把姿态结果里的脚部点按 IoU 一对一匹配到检测框。
 
@@ -181,13 +256,15 @@ class FootKeypointEstimator:
         dets = []
         for idx, (box, c) in enumerate(zip(xyxy, confs)):
             foot = None
+            kp_xy, kp_c = None, None
             if kxy is not None and idx < len(kxy):
-                kc = None
+                kp_xy = kxy[idx]
                 if kconf is not None and idx < len(kconf):
-                    kc = kconf[idx]
-                foot = ankle_foot_point(kxy[idx], kc, self.kp_conf, w, h)
+                    kp_c = kconf[idx]
+                foot = ankle_foot_point(kp_xy, kp_c, self.kp_conf, w, h)
             dets.append({'box': tuple(float(v) for v in box),
-                         'conf': float(c), 'foot': foot})
+                         'conf': float(c), 'foot': foot,
+                         'kxy': kp_xy, 'kconf': kp_c})
         return dets
 
     def annotate_boxes(self, frame, boxes):
@@ -196,7 +273,34 @@ class FootKeypointEstimator:
         if not self.enabled or not boxes:
             return boxes
         pose_dets = self.estimate(frame)
-        feet = match_feet(boxes, pose_dets, self.iou_thres)
+        if not pose_dets:
+            return boxes
+        h, w = frame.shape[:2] if hasattr(frame, 'shape') else (0, 0)
+        # 先按 IoU 一对一匹配检测框与姿态框（若携带原始关键点则结合检测框做触地修正）
+        mat = np.zeros((len(boxes), len(pose_dets)), dtype=np.float64)
+        cand_feet = {}
+        for i, box in enumerate(boxes):
+            b = (box.x1, box.y1, box.x2, box.y2)
+            for j, pd in enumerate(pose_dets):
+                if pd.get('kxy') is not None:
+                    foot = refine_box_foot_point(
+                        box, pd['kxy'], pd.get('kconf'),
+                        getattr(self, 'kp_conf', config.POSE_KP_CONF), w, h)
+                else:
+                    foot = pd.get('foot')
+                if foot is None:
+                    continue
+                cand_feet[(i, j)] = foot
+                mat[i, j] = _iou(b, pd['box'])
+        if not cand_feet:
+            return boxes
+        cost = np.where(mat >= self.iou_thres, -mat, 1e6)
+        rows, cols = linear_sum_assignment(cost)
+        feet = {}
+        for i, j in zip(rows, cols):
+            if mat[i, j] >= self.iou_thres and (int(i), int(j)) in cand_feet:
+                fpt = cand_feet[(int(i), int(j))]
+                feet[int(i)] = (float(fpt[0]), float(fpt[1]))
         self.last_foot_count = len(feet)
         if not feet:
             return boxes

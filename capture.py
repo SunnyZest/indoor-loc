@@ -9,6 +9,7 @@
 import glob
 import json
 import os
+import threading
 import time
 
 import cv2
@@ -33,7 +34,8 @@ class FrameSource:
     """
 
     def __init__(self, source, width=config.CAM_WIDTH, height=config.CAM_HEIGHT,
-                 use_mjpg=config.CAM_MJPEG, fps=30.0, camera_file=config.CAMERA_FILE):
+                 use_mjpg=config.CAM_MJPEG, fps=30.0, camera_file=config.CAMERA_FILE,
+                 async_read=None):
         self.source = str(source)
         self.frame_id = 0
         self.kind = None
@@ -43,6 +45,20 @@ class FrameSource:
         self.actual_size = None
         self.requested_size = (width, height)
         self._media_fps = float(fps) if fps and fps > 0.1 else 30.0
+
+        self._async_enabled = False
+        self._reader_thread = None
+        self._reader_stop = False
+        self._reader_done = False
+        self._cond = threading.Condition()
+        self._latest_frame = None
+        self._latest_ok = False
+        self._latest_seq = 0
+        self._consumed_seq = 0
+        self._latest_epoch = None
+        self._latest_mono = None
+        self._last_epoch = None
+        self._last_mono = None
 
         cf = camera_file
         if isinstance(cf, str) and cf.strip().lower() in ('', 'none', 'off'):
@@ -67,6 +83,9 @@ class FrameSource:
         elif self.source.isdigit():
             self.kind = 'camera'
             self._cap = self._open_camera(int(self.source), width, height, use_mjpg)
+            use_async = getattr(config, 'CAM_ASYNC', True) if async_read is None else bool(async_read)
+            if use_async:
+                self._start_async_reader()
         else:
             if not os.path.exists(self.source):
                 raise FileNotFoundError('输入不存在: %s' % self.source)
@@ -82,8 +101,21 @@ class FrameSource:
 
     # ---------- 打开摄像头 ----------
     @staticmethod
-    def _open_camera(index, width, height, use_mjpg):
-        # Windows 下 MSMF 对 1080P 支持最好；DSHOW 兼容性好但高分辨率常被限帧
+    def _configure_camera(cap, width, height, use_mjpg, target_fps):
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if use_mjpg:
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        if use_mjpg:
+            # Windows MSMF/DSHOW 设置宽高后常把格式重置回 YUY2(5fps)，必须再次锁定 MJPG 与帧率
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+        if target_fps and target_fps > 0:
+            cap.set(cv2.CAP_PROP_FPS, float(target_fps))
+
+    @classmethod
+    def _open_camera(cls, index, width, height, use_mjpg):
+        target_fps = float(getattr(config, 'CAM_FPS', 30) or 30)
         backend = cv2.CAP_MSMF if os.name == 'nt' else cv2.CAP_ANY
         cap = cv2.VideoCapture(index, backend)
         if not cap.isOpened():
@@ -91,14 +123,85 @@ class FrameSource:
             cap = cv2.VideoCapture(index)
         if not cap.isOpened():
             raise RuntimeError('摄像头 %d 打不开（被别的程序占用？）' % index)
-        if use_mjpg:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        # 有些驱动要先读几帧才真正切到目标分辨率
+        cls._configure_camera(cap, width, height, use_mjpg, target_fps)
+        # 预读几帧让驱动完成分辨率切换，并实测是否被锁在 5fps YUY2 模式
+        t0 = time.perf_counter()
+        ok_cnt = 0
+        last_shape = None
         for _ in range(3):
-            cap.read()
+            ok, f = cap.read()
+            if ok and f is not None:
+                ok_cnt += 1
+                last_shape = f.shape[:2]
+        dt = time.perf_counter() - t0
+        rep_fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        # Windows 下部分 UVC 摄像头在 MSMF 后端下忽略 MJPG 固定跑 4~5fps，尝试 DSHOW 择优
+        if os.name == 'nt' and use_mjpg and hasattr(cv2, 'CAP_DSHOW') and (
+                (0 < rep_fps <= 10.0) or (ok_cnt >= 2 and dt > 0.45)):
+            cap.release()
+            alt = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            if alt.isOpened():
+                cls._configure_camera(alt, width, height, use_mjpg, target_fps)
+                t1 = time.perf_counter()
+                alt_ok, alt_shape = 0, None
+                for _ in range(3):
+                    ok, f = alt.read()
+                    if ok and f is not None:
+                        alt_ok += 1
+                        alt_shape = f.shape[:2]
+                alt_dt = time.perf_counter() - t1
+                alt_fps = alt.get(cv2.CAP_PROP_FPS) or 0.0
+                if alt_ok > 0 and (last_shape is None or alt_shape == last_shape) and (
+                        alt_fps > max(rep_fps, 10.0) or alt_dt < dt * 0.75):
+                    return alt
+                alt.release()
+            cap = cv2.VideoCapture(index, backend)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(index)
+            cls._configure_camera(cap, width, height, use_mjpg, target_fps)
+            for _ in range(2):
+                cap.read()
         return cap
+
+    def _start_async_reader(self):
+        """后台持续排空摄像头缓冲队列，仅保留最新一帧与真实抓取时刻。"""
+        self._async_enabled = True
+        self._reader_stop = False
+        self._reader_done = False
+        self._reader_thread = threading.Thread(
+            target=self._reader_loop, name='cam-reader-%s' % self.source, daemon=True)
+        self._reader_thread.start()
+
+    def _reader_loop(self):
+        consecutive_fail = 0
+        while not self._reader_stop:
+            cap = self._cap
+            if cap is None:
+                break
+            ok, frame = cap.read()
+            t_epoch = time.time()
+            t_mono = time.monotonic()
+            if not ok or frame is None:
+                consecutive_fail += 1
+                if consecutive_fail >= 8:
+                    with self._cond:
+                        self._latest_ok = False
+                        self._reader_done = True
+                        self._cond.notify_all()
+                    break
+                time.sleep(0.01)
+                continue
+            consecutive_fail = 0
+            with self._cond:
+                self._latest_frame = frame
+                self._latest_ok = True
+                self._latest_epoch = t_epoch
+                self._latest_mono = t_mono
+                self._latest_seq += 1
+                self._cond.notify_all()
+        with self._cond:
+            self._reader_done = True
+            self._cond.notify_all()
 
     def _peek_image_size(self):
         img = cv2.imread(self._files[0])
@@ -143,26 +246,40 @@ class FrameSource:
                 return False, None
             frame = cv2.imread(self._files[self.frame_id])
             ok = frame is not None
+        elif self._async_enabled:
+            with self._cond:
+                if self._latest_seq == self._consumed_seq and not self._reader_done:
+                    self._cond.wait(timeout=2.0)
+                if self._latest_seq == self._consumed_seq or not self._latest_ok or self._latest_frame is None:
+                    return False, None
+                frame = self._latest_frame.copy()
+                self._consumed_seq = self._latest_seq
+                self._last_epoch = self._latest_epoch
+                self._last_mono = self._latest_mono
+                ok = True
         else:
             ok, frame = self._cap.read()
             if not ok:
                 # 摄像头偶发丢帧，重试一次；文件读到尾就直接结束
                 ok, frame = self._cap.read()
+            if ok and self.kind == 'camera':
+                self._last_epoch = time.time()
+                self._last_mono = time.monotonic()
         if ok:
             frame = self._apply_camera(frame)
             self.frame_id += 1
         return ok, frame
 
     def timestamp(self):
-        """采集时间戳：摄像头为 epoch 秒；离线源为从 0 起的确定性媒体秒。"""
+        """采集时间戳：摄像头为真实抓帧 epoch 秒；离线源为从 0 起的确定性媒体秒。"""
         if self.kind == 'camera':
-            return time.time()
+            return self._last_epoch if self._last_epoch is not None else time.time()
         return max(0, self.frame_id - 1) / self._media_fps
 
     def clock(self):
-        """跟踪使用的单调时间轴：摄像头为 monotonic 秒；离线源为媒体秒。"""
+        """跟踪使用的单调时间轴：摄像头为真实抓帧 monotonic 秒；离线源为媒体秒。"""
         if self.kind == 'camera':
-            return time.monotonic()
+            return self._last_mono if self._last_mono is not None else time.monotonic()
         return max(0, self.frame_id - 1) / self._media_fps
 
     def size_of(self, frame):
@@ -179,6 +296,14 @@ class FrameSource:
         return 0
 
     def release(self):
+        self._reader_stop = True
+        if self._async_enabled:
+            with self._cond:
+                self._cond.notify_all()
+            if self._reader_thread is not None and self._reader_thread.is_alive():
+                self._reader_thread.join(timeout=1.0)
+            self._reader_thread = None
+            self._async_enabled = False
         if self._cap is not None:
             self._cap.release()
             self._cap = None

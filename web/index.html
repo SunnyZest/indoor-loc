@@ -11,6 +11,7 @@
   <div class="brand">
     <span class="dot" id="roleDot"></span>
     <span class="title">indoor-loc 控制台</span>
+    <span class="sub-brand">室内视觉检测与多机协同定位</span>
     <span class="badge" id="roleBadge">设备端</span>
   </div>
   <div class="badges">
@@ -36,6 +37,7 @@
     </div>
     <div class="row">
       <button class="btn" id="btnCalib">场地标定</button>
+      <button class="btn" id="btnRoiToggle" title="实时切换是否仅保留黄色标定框内的落脚点">全画面定位：关</button>
     </div>
     <div class="hint" id="hint"></div>
   </section>
@@ -127,7 +129,7 @@
 
     <aside class="side">
       <div class="card">
-        <div class="card-head"><span>实时状态</span></div>
+        <div class="card-head"><span>实时状态</span><span class="muted small" id="mRes"></span></div>
         <div class="metrics">
           <div class="metric">
             <div class="label">画面人数</div>
@@ -138,7 +140,9 @@
             <div class="value" id="mFps">0.0</div>
           </div>
         </div>
+        <div class="mode-tags" id="modeTags"></div>
         <div class="muted small" id="mStats">等待设备上报检测统计</div>
+        <div class="diag-alert" id="diagAlert" hidden></div>
       </div>
 
       <div class="card">
@@ -195,8 +199,14 @@
       <span>场地标定</span>
       <button class="btn" id="calibClose">关闭</button>
     </div>
-    <div class="calib-tip">在画面上按顺序点击四个地面角点：左上 → 右上 → 右下 → 左下。世界坐标统一取自 common_ground.json，两台设备用同一份，保证映射到同一个坐标系。</div>
+    <div class="calib-tip">请按<b>地面物理标记</b>依次点击 P1 → P2 → P3 → P4 四个地面控制点。<b>多相机协同时，各相机必须点地面上同一组物理角点顺序（不要按各自画面左上/右上点选，否则坐标系会旋转错位）</b>。青色虚线为当前已保存标定，便于核对机位是否移动。</div>
     <div class="calib-worlds" id="calibWorlds"></div>
+    <div class="calib-size-row">
+      <span class="muted small">公共地面矩形真值（米）：</span>
+      <label class="small">长 X <input id="worldW" type="number" step="0.1" min="0.2" max="200" value="6.0"></label>
+      <label class="small">宽 Y <input id="worldH" type="number" step="0.1" min="0.2" max="200" value="4.0"></label>
+      <button class="btn small-btn" id="btnSaveWorld" type="button">更新场地尺寸</button>
+    </div>
     <label class="calib-roi"><input type="checkbox" id="calibRoiFull"> 有效区域使用整幅画面（不限于标定四角，适合靠近画面边缘的目标）</label>
     <div class="calib-step" id="calibStep">正在抓取画面...</div>
     <div class="calib-stage">

@@ -44,6 +44,9 @@ from output import draw_overlay
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, 'web')
+STREAM_MAX_W = 960        # 网页预览流最大宽度；避免每帧对 1080P 原图做高成本 JPEG 编码
+STREAM_JPEG_QUALITY = 70
+RAW_JPEG_QUALITY = 90     # 标定抓帧按需编码，只在打开标定/抓帧时消耗 CPU
 
 
 class LocalLink:
@@ -79,10 +82,11 @@ class Console:
         self.dev_stop = threading.Event()
         self.dev_thread = None
         self.latest_jpeg = None
-        self.latest_raw_jpeg = None
+        self.latest_raw_frame = None
         self.latest_raw_size = None
         self.raw_seq = 0
         self.hub = None
+        self.no_region = False
         self._probe_t = 0.0
         self._probe_ok = False
         self.status = {
@@ -90,6 +94,10 @@ class Console:
             'objs': [],
             'fps': 0.0,
             'stats': {'raw': 0, 'drop_height': 0, 'kept': 0},
+            'foot_mode': '',
+            'infer_device': '',
+            'frame_size': None,
+            'roi_source': 'calib',
             'error': '',
         }
 
@@ -192,7 +200,7 @@ class Console:
         self.dev_thread.join(timeout=5)
         with self.lock:
             self.latest_jpeg = None
-            self.latest_raw_jpeg = None
+            self.latest_raw_frame = None
             self.latest_raw_size = None
             self.status['persons'] = 0
             self.status['objs'] = []
@@ -214,6 +222,9 @@ class Console:
             'shared': [],
             'world_hash': None,
             'mean_error': None,
+            'corners_pixel': [],
+            'image_size': None,
+            'roi_source': 'calib',
         }
         try:
             info['shared'] = [list(p) for p in self.shared_world()]
@@ -225,25 +236,56 @@ class Console:
                     c = json.load(f)
                 info['world_hash'] = c.get('world_hash')
                 info['mean_error'] = c.get('check_mean_error_m')
+                info['corners_pixel'] = c.get('corners_pixel') or []
+                info['image_size'] = c.get('image_size')
+                info['roi_source'] = c.get('roi_source', 'calib')
             except Exception:
                 pass
         return info
 
+    def save_shared_world(self, width_m, height_m):
+        w = float(width_m)
+        h = float(height_m)
+        if not (np.isfinite(w) and np.isfinite(h) and 0.2 <= w <= 200.0 and 0.2 <= h <= 200.0):
+            return False, '场地长宽需在 0.2 ~ 200 米之间', None
+        pts = [[0.0, 0.0], [round(w, 3), 0.0], [round(w, 3), round(h, 3)], [0.0, round(h, 3)]]
+        path = os.path.join(ROOT, 'common_ground.json')
+        payload = {
+            'points': pts,
+            'unit': 'm',
+            'note': '地面矩形四角真实世界坐标 (P1 原点 -> P2 X轴 -> P3 对角 -> P4 Y轴)，多设备共用此文件重新标定以保持 world_hash 一致',
+        }
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return True, '已更新公共场地尺寸 %.2fm × %.2fm，请对所有相机重新保存标定' % (w, h), {
+            'shared': pts,
+            'world_hash': protocol.world_hash(pts),
+        }
+
+    @staticmethod
+    def _encode_jpeg(frame, quality):
+        if frame is None:
+            return None
+        ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        return buf.tobytes() if ok else None
+
     def calib_frame(self):
         with self.lock:
-            jpg = self.latest_raw_jpeg
+            frame = None if self.latest_raw_frame is None else self.latest_raw_frame.copy()
             seq = self.raw_seq
         if self.device_running():
-            # 等设备线程出下一帧，保证拿到的是点击之后的最新画面
+            # 等设备线程缓存下一帧，保证拿到的是点击之后的最新画面；编码只在请求时做
             deadline = time.time() + 2.0
             while time.time() < deadline:
                 time.sleep(0.05)
                 with self.lock:
-                    if self.raw_seq != seq and self.latest_raw_jpeg is not None:
-                        return self.latest_raw_jpeg
-            return jpg
-        if jpg is not None:
-            return jpg
+                    if self.raw_seq != seq and self.latest_raw_frame is not None:
+                        frame = self.latest_raw_frame.copy()
+                        break
+            if frame is not None:
+                return self._encode_jpeg(frame, RAW_JPEG_QUALITY)
+        if frame is not None:
+            return self._encode_jpeg(frame, RAW_JPEG_QUALITY)
         src = FrameSource(self.args.source, self.args.width, self.args.height,
                           fps=self.args.source_fps, camera_file=self.args.camera)
         frame = None
@@ -254,10 +296,7 @@ class Console:
                     frame = f
         finally:
             src.release()
-        if frame is None:
-            return None
-        ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        return buf.tobytes() if ok else None
+        return self._encode_jpeg(frame, 85)
 
     def calib_save(self, points, roi_full=False):
         if not isinstance(points, list) or len(points) != 4:
@@ -342,6 +381,10 @@ class Console:
                 link = HubLink(hub_addr, retry_seconds=3)
 
             wpts = loc.corners_world if len(loc.corners_world) else []
+            with self.lock:
+                self.status['foot_mode'] = getattr(det, 'foot_mode', 'box')
+                self.status['infer_device'] = 'GPU' if str(det.device) != 'cpu' else 'CPU'
+                self.status['roi_source'] = getattr(loc, 'roi_source', 'calib')
             link.send({
                 'type': 'hello', 'dev': self.dev,
                 'world_hash': protocol.world_hash(wpts) if len(wpts) == 4 else None,
@@ -367,6 +410,7 @@ class Console:
                                          foot_mode=getattr(det, 'foot_mode', 'box')))
             run_loop(self.dev, src, det, loc, link, stop_event=self.dev_stop,
                      max_fps=self.args.max_fps, thumb=True, thumb_every=3,
+                     no_region=lambda: self.no_region,
                      on_frame=on_frame, on_observation=self.experiment.feed, tracker=tracker)
         except Exception as e:
             self._set_error('%s: %s' % (type(e).__name__, e))
@@ -378,20 +422,26 @@ class Console:
                 src.release()
 
     def _on_frame(self, frame, loc, records, boxes, fps, n_frame, stats, tracker):
-        """run_loop 的每帧回调：缓存原始帧供标定抓帧，叠加并编码供页面显示。"""
+        """run_loop 的每帧回调：缓存原始帧供标定抓帧，叠加后缩小再编码供页面显示。"""
+        h, w = frame.shape[:2]
         if n_frame % 3 == 1:
-            ok_raw, buf_raw = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            if ok_raw:
-                with self.lock:
-                    self.latest_raw_jpeg = buf_raw.tobytes()
-                    self.latest_raw_size = (frame.shape[1], frame.shape[0])
-                    self.raw_seq = n_frame
-        draw_overlay(frame, loc, records, boxes, fps, -1, tracker)
-        ok_jpg, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            with self.lock:
+                self.latest_raw_frame = frame.copy()
+                self.latest_raw_size = (w, h)
+                self.raw_seq = n_frame
+        draw_overlay(frame, loc, records, boxes, fps, -1, tracker, no_region=self.no_region)
+        if w > STREAM_MAX_W:
+            scale = STREAM_MAX_W / float(w)
+            disp = cv2.resize(frame, (STREAM_MAX_W, max(1, int(round(h * scale)))),
+                              interpolation=cv2.INTER_AREA)
+        else:
+            disp = frame
+        ok_jpg, buf = cv2.imencode('.jpg', disp, [int(cv2.IMWRITE_JPEG_QUALITY), STREAM_JPEG_QUALITY])
         if ok_jpg:
             with self.lock:
                 self.latest_jpeg = buf.tobytes()
                 self.status['persons'] = len(records)
+                self.status['frame_size'] = [w, h]
                 self.status['objs'] = [
                     {'track_id': r['track_id'],
                      'color': tracker.tracks[r['track_id']].color if r['track_id'] in tracker.tracks else 0,
@@ -419,6 +469,7 @@ class Console:
             'device_running': self.device_running(),
             'has_calib': os.path.exists(self.calib_path),
             'calib': self.calib_path,
+            'no_region': bool(self.no_region),
         })
         return st
 
@@ -434,9 +485,18 @@ class DeviceStartBody(BaseModel):
     hub: Optional[str] = None
 
 
+class RoiToggleBody(BaseModel):
+    no_region: bool = False
+
+
 class CalibSaveBody(BaseModel):
     points: list
     roi_full: bool = False
+
+
+class WorldSaveBody(BaseModel):
+    width_m: float
+    height_m: float
 
 
 def create_app(console):
@@ -534,6 +594,20 @@ def create_app(console):
             out.update(data)
         return out
 
+    @app.post('/api/calib/world')
+    def api_calib_world(body: WorldSaveBody):
+        ok, msg, data = console.save_shared_world(body.width_m, body.height_m)
+        out = {'ok': ok, 'msg': msg}
+        if data:
+            out.update(data)
+        return out
+
+    @app.post('/api/device/roi')
+    def api_device_roi(body: RoiToggleBody):
+        console.no_region = bool(body.no_region)
+        msg = '已切换为全画面定位（忽略标定框裁剪）' if console.no_region else '已切换为仅标定有效区域内定位'
+        return {'ok': True, 'no_region': console.no_region, 'msg': msg}
+
     @app.post('/api/hub/start')
     def api_hub_start():
         ok, msg = console.start_hub()
@@ -562,6 +636,9 @@ def create_app(console):
             'fusion': s['fusion'], 'has_fused': has_fused,
             'devices': s['devices'],
             'device_frames': s['device_frames'],
+            'device_fps': s.get('device_fps', {}),
+            'clock_offsets_ms': s.get('clock_offsets_ms', {}),
+            'clock_synced': s.get('clock_synced', {}),
             'messages': s['messages'],
             'objects': s['objects'],
             'windows': s['windows'],
@@ -595,18 +672,27 @@ def create_app(console):
                 if h is None or h.stop.is_set():
                     await asyncio.sleep(0.2)
                     continue
-                ok, buf = cv2.imencode('.jpg', h.draw(), [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                if ok:
-                    jpg = buf.tobytes()
+
+                def render():
+                    if h.stop.is_set():
+                        return None
+                    ok, buf = cv2.imencode('.jpg', h.draw(include_thumbs=False),
+                                           [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                    return buf.tobytes() if ok else None
+
+                # 绘图与 JPEG 编码放到工作线程，避免阻塞 FastAPI 事件循环和状态接口
+                jpg = await asyncio.to_thread(render)
+                if jpg:
                     yield (b'--frame\r\nContent-Type: image/jpeg\r\n'
                            b'Content-Length: ' + str(len(jpg)).encode() + b'\r\n\r\n' +
                            jpg + b'\r\n')
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.12)
         return StreamingResponse(gen(), media_type='multipart/x-mixed-replace; boundary=frame')
 
     @app.get('/stream/device/{dev}')
     async def stream_device(dev: str, request: Request):
         async def gen():
+            last_img = None
             last = None
             while True:
                 if await request.is_disconnected():
@@ -617,7 +703,9 @@ def create_app(console):
                     continue
                 with h.lock:
                     img = h.thumbs.get(dev)
-                if img is not None:
+                # 缩略图对象没变就不重复编码，避免浏览器多路画面抢占 CPU
+                if img is not None and img is not last_img:
+                    last_img = img
                     ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                     if ok:
                         jpg = buf.tobytes()
@@ -626,7 +714,7 @@ def create_app(console):
                             yield (b'--frame\r\nContent-Type: image/jpeg\r\n'
                                    b'Content-Length: ' + str(len(jpg)).encode() + b'\r\n\r\n' +
                                    jpg + b'\r\n')
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.12)
         return StreamingResponse(gen(), media_type='multipart/x-mixed-replace; boundary=frame')
 
     @app.post('/api/device/start')

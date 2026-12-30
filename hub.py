@@ -16,6 +16,7 @@ from collections import defaultdict, deque
 import numpy as np
 
 from pathlib import Path
+import config
 from fusion import Fusion
 from tracking import PALETTE
 import protocol
@@ -46,6 +47,11 @@ class Hub:
         self.window_devs = defaultdict(set)    # window_id -> 出现过的设备（只要发过帧就算）
         self.window_devs_obj = defaultdict(set)  # window_id -> 真正有目标的设备
         self.dev_frames = defaultdict(int)     # dev -> 收到的帧数，用来区分"没连上"和"没检出"
+        self.dev_arrivals = defaultdict(lambda: deque(maxlen=25))
+        self.dev_deltas = defaultdict(lambda: deque(maxlen=25))
+        self.dev_clock_offset = {}             # dev -> 估计的 (hub_epoch - dev_epoch) 秒
+        self.dev_clock_synced = {}             # dev -> 是否已启用跨机时钟偏差补偿
+        self._last_fusion_t = {}               # dev -> 最近一次送入融合器的单调时间戳
         self.n_msg = 0
         self.n_obj = 0
         self.t_start = time.time()
@@ -93,6 +99,11 @@ class Hub:
             self.fusion.remove(dev)
             self.devices.pop(dev, None)
             self.world_hashes.pop(dev, None)
+            self.dev_arrivals.pop(dev, None)
+            self.dev_deltas.pop(dev, None)
+            self.dev_clock_offset.pop(dev, None)
+            self.dev_clock_synced.pop(dev, None)
+            self._last_fusion_t.pop(dev, None)
         print('[conn] dev=%s disconnected (devices=%d)' % (dev, len(self.devices)))
 
     def _check_world_consistency(self):
@@ -103,6 +114,29 @@ class Hub:
             print('[ERROR] 坐标系不一致，各设备的 world_hash 如下，请用同一组公共控制点重标：')
             for d, h in hashes.items():
                 print('        %-8s %s' % (d, h))
+
+    def _align_fusion_time(self, dev, t):
+        """对真实 epoch 实时流估计跨机时钟/管线固定偏差，持续超过门限时自动对齐到中心站时钟。"""
+        now_mono = time.monotonic()
+        self.dev_arrivals[dev].append(now_mono)
+        t_fusion = t
+        # 仅针对真实摄像头 epoch 秒（> 1e9）；离线回放或单元测试合成秒数严格保持原值
+        if t > 1e9:
+            now_epoch = time.time()
+            self.dev_deltas[dev].append(now_epoch - t)
+            med = float(np.median(self.dev_deltas[dev]))
+            self.dev_clock_offset[dev] = med
+            min_skew = float(getattr(config, 'CLOCK_SYNC_MIN_SKEW', 0.12))
+            if getattr(config, 'HUB_CLOCK_SYNC', True) and abs(med) >= min_skew:
+                t_fusion = t + (med - 0.025)
+                self.dev_clock_synced[dev] = True
+            else:
+                self.dev_clock_synced[dev] = False
+        prev = self._last_fusion_t.get(dev)
+        if prev is not None and t_fusion <= prev and self.dev_clock_synced.get(dev):
+            t_fusion = prev + 1e-4
+        self._last_fusion_t[dev] = t_fusion
+        return t_fusion
 
     def _on_frame(self, msg):
         dev = msg['dev']
@@ -128,7 +162,8 @@ class Hub:
             # 每帧刷一次：中心站要能边跑边看，不能等进程退出才落盘
             self._csv.flush()
             self.log.write(dev, msg.get('seq', ''), t, msg.get('stats'), len(objs))
-            self.fusion.push(dict(msg, t=t, objs=objs))
+            t_fusion = self._align_fusion_time(dev, t)
+            self.fusion.push(dict(msg, t=t_fusion, objs=objs))
 
     def _on_thumb(self, msg):
         import cv2
@@ -153,12 +188,22 @@ class Hub:
             multi_obj = sum(1 for s in self.window_devs_obj.values() if len(s) >= 2)
             frames = dict(self.dev_frames)
             n_msg, n_obj = self.n_msg, self.n_obj
+            dev_fps = {}
+            for d in devs:
+                arr = self.dev_arrivals.get(d)
+                if arr and len(arr) >= 2 and arr[-1] > arr[0]:
+                    dev_fps[d] = round((len(arr) - 1) / (arr[-1] - arr[0]), 1)
+            clock_offsets_ms = {d: int(round(v * 1000.0)) for d, v in self.dev_clock_offset.items() if d in devs}
+            clock_synced = {d: bool(self.dev_clock_synced.get(d)) for d in devs}
         el = max(time.time() - self.t_start, 1e-6)
         return {
             'devices': devs,
             'diagnostics': diagnostics,
             'fusion': fusion,
             'device_frames': frames,
+            'device_fps': dev_fps,
+            'clock_offsets_ms': clock_offsets_ms,
+            'clock_synced': clock_synced,
             'messages': n_msg,
             'objects': n_obj,
             'msg_per_sec': round(n_msg / el, 2),
@@ -177,53 +222,66 @@ class Hub:
                 self.fusion.close()
 
     # ---------- 绘图 ----------
-    def draw(self):
+    def draw(self, include_thumbs=True):
         import cv2
         with self.lock:
-            corners = [c for d in self.devices.values() for c in d['corners_world']]
+            dev_polys = [d['corners_world'] for d in self.devices.values() if len(d.get('corners_world') or ()) >= 3]
+            corners = [c for poly in dev_polys for c in poly]
             fused = self.fusion.snapshot()
             targets = fused['targets']
             blocked = fused['reason']
             paths = {r['track_id']: list(self.fusion.tracker.tracks[r['track_id']].path)
-                     for r in targets}
+                     for r in targets if r['track_id'] in self.fusion.tracker.tracks}
             colors = {r['track_id']: self.fusion.tracker.tracks[r['track_id']].color
-                      for r in targets}
+                      for r in targets if r['track_id'] in self.fusion.tracker.tracks}
             thumbs = dict(self.thumbs)
             devs = list(self.devices)
-            dev_frames = dict(self.dev_frames)
 
         if corners:
             xs = [c[0] for c in corners]
             ys = [c[1] for c in corners]
         else:
             xs, ys = [0.0, 6.0], [0.0, 4.0]
-        x0, x1 = min(xs) - 0.5, max(xs) + 0.5
-        y0, y1 = min(ys) - 0.5, max(ys) + 0.5
+        x0, x1 = min(xs) - 0.6, max(xs) + 0.6
+        y0, y1 = min(ys) - 0.6, max(ys) + 0.6
         x1 = max(x1, x0 + 1e-3)
         y1 = max(y1, y0 + 1e-3)
 
         pw, ph = 900, 600
-        strip = 150 if thumbs else 0
-        canvas = np.full((ph + strip, pw, 3), 32, dtype=np.uint8)
+        show_strip = bool(include_thumbs and thumbs)
+        strip = 150 if show_strip else 0
+        canvas = np.full((ph + strip, pw, 3), 26, dtype=np.uint8)
 
         def to_px(X, Y):
-            px = 60 + (X - x0) / (x1 - x0) * (pw - 120)
-            py = ph - 50 - (Y - y0) / (y1 - y0) * (ph - 100)
-            return int(px), int(py)
+            px = 64 + (X - x0) / (x1 - x0) * (pw - 128)
+            py = ph - 52 - (Y - y0) / (y1 - y0) * (ph - 104)
+            return int(round(px)), int(round(py))
+
+        px_per_m = 0.5 * ((pw - 128) / (x1 - x0) + (ph - 104) / (y1 - y0))
 
         # 1 米网格
         gx = np.arange(np.ceil(x0), np.floor(x1) + 1, 1.0)
         gy = np.arange(np.ceil(y0), np.floor(y1) + 1, 1.0)
         for g in gx:
-            cv2.line(canvas, to_px(g, y0), to_px(g, y1), (55, 55, 55), 1)
-            cv2.putText(canvas, '%d' % int(round(g)), (to_px(g, y0)[0] - 8, ph - 24),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (130, 130, 130), 1, cv2.LINE_AA)
+            cv2.line(canvas, to_px(g, y0), to_px(g, y1), (48, 52, 60), 1)
+            cv2.putText(canvas, '%dm' % int(round(g)), (to_px(g, y0)[0] - 10, ph - 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (140, 148, 160), 1, cv2.LINE_AA)
         for g in gy:
-            cv2.line(canvas, to_px(x0, g), to_px(x1, g), (55, 55, 55), 1)
-            cv2.putText(canvas, '%d' % int(round(g)), (20, to_px(x0, g)[1] + 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (130, 130, 130), 1, cv2.LINE_AA)
-        cv2.putText(canvas, 'ground plane (m)  X right, Y up', (60, 26),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
+            cv2.line(canvas, to_px(x0, g), to_px(x1, g), (48, 52, 60), 1)
+            cv2.putText(canvas, '%dm' % int(round(g)), (16, to_px(x0, g)[1] + 4),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (140, 148, 160), 1, cv2.LINE_AA)
+        cv2.putText(canvas, 'Ground Plane (m)   X ->   Y ^', (64, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, (215, 222, 232), 1, cv2.LINE_AA)
+
+        # 绘制标定地面多边形边界及角点编号 P1..P4
+        ref_poly = dev_polys[0] if dev_polys else [[0.0, 0.0], [6.0, 0.0], [6.0, 4.0], [0.0, 4.0]]
+        poly_px = np.asarray([to_px(c[0], c[1]) for c in ref_poly], dtype=np.int32)
+        cv2.polylines(canvas, [poly_px], True, (40, 165, 225), 2, cv2.LINE_AA)
+        for idx, (wx, wy) in enumerate(ref_poly, 1):
+            cx, cy = to_px(wx, wy)
+            cv2.circle(canvas, (cx, cy), 4, (0, 205, 255), -1, cv2.LINE_AA)
+            cv2.putText(canvas, 'P%d' % idx, (cx + 6, cy - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.44, (140, 215, 245), 1, cv2.LINE_AA)
 
         # 一台设备都没连上时给出明确提示，避免误判成"检测不到人"
         if not devs:
@@ -236,19 +294,27 @@ class Hub:
                         (pw // 2 - 196, ph // 2 + 46),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (100, 100, 100), 1, cv2.LINE_AA)
 
-        # 每条轨迹单独绘制。预测使用空心圆，实测使用实心圆。
+        # 每条轨迹单独绘制。预测使用空心圆，实测使用实心圆，含融合不确定度圈。
         for r in targets:
             tid = r['track_id']
-            color = PALETTE[colors[tid] % len(PALETTE)]
-            pts = [to_px(*p) for p in paths[tid]]
+            color = PALETTE[colors.get(tid, 0) % len(PALETTE)]
+            pts = [to_px(*p) for p in paths.get(tid, ())]
             if len(pts) > 1:
                 cv2.polylines(canvas, [np.asarray(pts, np.int32)], False, color, 2, cv2.LINE_AA)
             px, py = to_px(r['x'], r['y'])
-            cv2.circle(canvas, (px, py), 7, color, 2 if r['kind'] == 'predicted' else -1)
-            cv2.putText(canvas, 'G%d %s' % (tid, r['kind']), (px+10, py-8),
-                        cv2.FONT_HERSHEY_SIMPLEX, .52, color, 1, cv2.LINE_AA)
+            sigma = r.get('sigma_m')
+            if isinstance(sigma, (int, float)) and sigma > 0:
+                rad = max(10, min(120, int(round(sigma * px_per_m))))
+                cv2.circle(canvas, (px, py), rad, tuple(int(c * 0.45) for c in color), 1, cv2.LINE_AA)
+            if r['kind'] == 'predicted':
+                cv2.circle(canvas, (px, py), 8, color, 2, cv2.LINE_AA)
+            else:
+                cv2.circle(canvas, (px, py), 9, (255, 255, 255), 1, cv2.LINE_AA)
+                cv2.circle(canvas, (px, py), 7, color, -1, cv2.LINE_AA)
+            cv2.putText(canvas, 'G%d %s (%.2f, %.2f)' % (tid, r['kind'], r['x'], r['y']),
+                        (px + 11, py - 8), cv2.FONT_HERSHEY_SIMPLEX, .50, color, 1, cv2.LINE_AA)
         if blocked and devs:
-            cv2.putText(canvas, 'Fusion paused: check calibration and device count', (60, 52),
+            cv2.putText(canvas, 'Fusion paused: check calibration and device count', (64, 52),
                         cv2.FONT_HERSHEY_SIMPLEX, .5, (100, 160, 255), 1, cv2.LINE_AA)
 
         s = self.stats()
@@ -256,12 +322,12 @@ class Hub:
                     % (len(s['devices']), s['messages'], s['objects'],
                        s['windows'], s['windows_multi_device'],
                        s['windows_multi_device_with_obj']),
-                    (60, ph - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1, cv2.LINE_AA)
+                    (64, ph - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 216, 224), 1, cv2.LINE_AA)
 
-        # 缩略图分屏
-        if thumbs:
+        # 缩略图分屏（独立 --view 窗口使用；网页端已有独立卡片可传 include_thumbs=False）
+        if show_strip:
             x = 8
-            for k, dev in enumerate(devs):
+            for dev in devs:
                 img = thumbs.get(dev)
                 if img is None:
                     continue

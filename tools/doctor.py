@@ -60,9 +60,12 @@ def check_camera(index, width, height):
     if not cap.isOpened():
         print('%s 摄像头 %d 打不开：被占用、序号不对，或没插' % (FAIL, index))
         return False
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+    cap.set(cv2.CAP_PROP_FPS, 30)
     frame = None
     for _ in range(5):
         ok, f = cap.read()

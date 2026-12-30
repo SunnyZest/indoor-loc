@@ -57,6 +57,36 @@ class PersonDetector:
             return float(self.min_box_h)
         return float(self.min_box_h) * float(frame.shape[0]) / float(ref)
 
+    @staticmethod
+    def _box_area(b):
+        return max(0.0, b.x2 - b.x1) * max(0.0, b.y2 - b.y1)
+
+    def _suppress_contained(self, boxes):
+        """补足常规 IoU-NMS 对嵌套/包含框的漏杀：小框大部分落在高置信大框内则丢弃。"""
+        if len(boxes) < 2:
+            return boxes
+        thresh = float(getattr(config, 'NMS_CONTAIN_IOU', 0.80))
+        kept, dropped = [], 0
+        for b in boxes:  # 已按置信度降序
+            area_b = self._box_area(b)
+            duplicate = False
+            for k in kept:
+                ix1, iy1 = max(b.x1, k.x1), max(b.y1, k.y1)
+                ix2, iy2 = min(b.x2, k.x2), min(b.y2, k.y2)
+                iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+                inter = iw * ih
+                small = min(area_b, self._box_area(k))
+                if small > 1e-6 and inter / small >= thresh:
+                    duplicate = True
+                    break
+            if duplicate:
+                dropped += 1
+            else:
+                kept.append(b)
+        if dropped:
+            self.last_stats['drop_duplicate'] = dropped
+        return kept
+
     def detect(self, frame):
         """返回按置信度降序排列的 Box 列表。"""
         result = self.model.predict(
@@ -94,10 +124,25 @@ class PersonDetector:
             boxes.append(Box(float(x1), float(y1), float(x2), float(y2), float(c)))
 
         boxes.sort(key=lambda b: -b.conf)  # 单帧内按置信度降序编号
+        boxes = self._suppress_contained(boxes)
         est = getattr(self, 'foot_estimator', None)
         if est is not None and getattr(est, 'enabled', False) and boxes:
             boxes = est.annotate_boxes(frame, boxes)
             self.last_stats['foot_pose'] = int(getattr(est, 'last_foot_count', 0))
+            # 级联确认：高置信框直接保留；中低置信框必须被姿态关键点确认，
+            # 用来压掉室内杂物/反光造成的假阳性（类似开源里 detector + pose/ReID 二次确认的做法）
+            verify_conf = float(getattr(config, 'POSE_VERIFY_CONF', 0.65))
+            kept, drop_pose = [], 0
+            for b in boxes:
+                has_foot = (getattr(b, 'foot_u', None) is not None and
+                            getattr(b, 'foot_v', None) is not None)
+                if b.conf >= verify_conf or has_foot:
+                    kept.append(b)
+                else:
+                    drop_pose += 1
+            if drop_pose:
+                self.last_stats['drop_pose'] = drop_pose
+            boxes = kept
         self.last_stats['kept'] = len(boxes)
         return boxes
 

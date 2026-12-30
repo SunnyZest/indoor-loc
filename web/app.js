@@ -11,6 +11,9 @@ async function api(path, body) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {})
     });
+    if (res.status === 404) {
+      return { ok: false, status: 404, msg: '后台服务代码已更新，请在运行终端按 Ctrl+C 重启一次 ui.py 后使用此功能' };
+    }
     return await res.json();
   } catch (e) {
     return { ok: false, msg: '请求失败：' + e };
@@ -82,13 +85,62 @@ async function refresh() {
   $('videoSub').textContent = s.device_running ? '实时' : '未启动';
 
   $('mPersons').textContent = s.persons;
-  $('mFps').textContent = Number(s.fps || 0).toFixed(1);
+  const fpsVal = Number(s.fps || 0);
+  $('mFps').textContent = fpsVal.toFixed(1);
+  if ($('mRes')) {
+    $('mRes').textContent = Array.isArray(s.frame_size) && s.frame_size.length === 2
+      ? (s.frame_size[0] + '×' + s.frame_size[1])
+      : '';
+  }
+
+  const noRegion = !!s.no_region;
+  const roiBtn = $('btnRoiToggle');
+  if (roiBtn) {
+    roiBtn.textContent = '全画面定位：' + (noRegion ? '开' : '关');
+    roiBtn.className = 'btn' + (noRegion ? ' active-toggle' : '');
+    roiBtn.dataset.noRegion = noRegion ? '1' : '0';
+  }
+
+  const tagsEl = $('modeTags');
+  if (tagsEl) {
+    const chips = [];
+    const st0 = s.stats || {};
+    const footMode = s.foot_mode || (st0.foot_pose !== undefined ? 'pose' : '');
+    if (footMode) {
+      chips.push('<span class="badge ok">' + (footMode === 'pose' ? '姿态触地定位' : '框底中点定位') + '</span>');
+    }
+    if (s.infer_device) {
+      chips.push('<span class="badge">' + s.infer_device + ' 推理</span>');
+    }
+    if (s.device_running) {
+      const fullRoi = noRegion || s.roi_source === 'full';
+      chips.push('<span class="badge">' + (fullRoi ? 'ROI：全画面' : 'ROI：标定四角') + '</span>');
+    }
+    tagsEl.innerHTML = chips.join('');
+  }
+
   const st = s.stats || {};
   $('mStats').textContent = '检出 ' + (st.raw || 0) +
     ' · 过矮 ' + (st.drop_height || 0) +
     ' · 区域外 ' + (st.drop_region || 0) +
     ' · 投影失败 ' + (st.drop_projection || 0) +
+    (st.foot_pose !== undefined ? ' · 姿态命中 ' + st.foot_pose : '') +
+    (st.drop_duplicate ? ' · 重复框 ' + st.drop_duplicate : '') +
+    (st.drop_pose ? ' · 姿态未确认 ' + st.drop_pose : '') +
     ' · 有效 ' + s.persons;
+
+  const diag = $('diagAlert');
+  if (diag) {
+    const tips = [];
+    if (s.device_running && s.persons === 0 && (st.drop_region || 0) > 0) {
+      tips.push('已检出人员，但落脚点在黄色标定区外：请走入标定框内，或点击上方「全画面定位」。');
+    }
+    if (s.device_running && fpsVal > 0 && fpsVal < 8.0) {
+      tips.push('当前采集帧率偏低（' + fpsVal.toFixed(1) + ' FPS）：如刚完成代码优化，请重启一次 ui.py 以启用异步 MJPG 高帧率采集。');
+    }
+    diag.hidden = tips.length === 0;
+    diag.textContent = tips.join(' ');
+  }
 
   renderObjs(s.objs);
   window.dispatchEvent(new CustomEvent('device-status', {detail:s}));
@@ -155,8 +207,9 @@ async function refreshHub() {
       const dot = document.createElement('span');
       dot.className = 'dot';
       dot.style.cssText = 'display:inline-block;margin-right:5px;background:' + trackColor(r.color);
+      const sig = typeof r.sigma_m === 'number' ? ' ±' + r.sigma_m.toFixed(2) + 'm' : '';
       chip.append(dot, 'G' + r.track_id + '  ' + names[r.kind] +
-        '  (' + r.x.toFixed(2) + ', ' + r.y.toFixed(2) + ') m');
+        '  (' + r.x.toFixed(2) + ', ' + r.y.toFixed(2) + ') m' + sig);
       chips.append(chip);
     }
   } else $('fusionInfo').textContent = ext ? '仅内置中心站提供实时轨迹' : '等待中心站';
@@ -229,10 +282,14 @@ async function refreshHub() {
       st.dataset.role = 'state';
       name.appendChild(nm);
       name.appendChild(st);
+      const meta = document.createElement('div');
+      meta.className = 'dev-meta';
+      meta.dataset.role = 'meta';
       const img = document.createElement('img');
       img.alt = dev;
       img.src = '/stream/device/' + encodeURIComponent(dev) + '?ts=' + Date.now();
       card.appendChild(name);
+      card.appendChild(meta);
       card.appendChild(img);
       grid.appendChild(card);
     }
@@ -241,8 +298,21 @@ async function refreshHub() {
     if (stEl) {
       stEl.textContent = rec && rec.length
         ? '(' + Number(rec[rec.length - 1][1]).toFixed(2) + ', ' +
-          Number(rec[rec.length - 1][2]).toFixed(2) + ')'
+          Number(rec[rec.length - 1][2]).toFixed(2) + ') m'
         : '无目标';
+    }
+    const metaEl = card.querySelector('[data-role="meta"]');
+    if (metaEl) {
+      const dfps = (s.device_fps || {})[dev];
+      const skew = (s.clock_offsets_ms || {})[dev];
+      const synced = (s.clock_synced || {})[dev];
+      const fcnt = (s.device_frames || {})[dev] || 0;
+      const leftTxt = dfps !== undefined ? (Number(dfps).toFixed(1) + ' fps · ' + fcnt + ' 帧') : ('累计 ' + fcnt + ' 帧');
+      let rightTxt = '';
+      if (skew !== undefined) {
+        rightTxt = synced ? ('时钟已对齐 (' + (skew > 0 ? '+' : '') + skew + 'ms)') : ('Δt ' + (skew > 0 ? '+' : '') + skew + 'ms');
+      }
+      metaEl.innerHTML = '<span>' + leftTxt + '</span><span>' + rightTxt + '</span>';
     }
   });
 }
@@ -275,19 +345,63 @@ $('btnDevStop').onclick = async () => {
   refresh();
 };
 
+if ($('btnRoiToggle')) {
+  $('btnRoiToggle').onclick = async () => {
+    const next = $('btnRoiToggle').dataset.noRegion !== '1';
+    const r = await api('/api/device/roi', { no_region: next });
+    setHint(r.msg, !r.ok);
+    refresh();
+  };
+}
+
 let calibPts = [];
+let calibSavedPts = [];
+let calibSavedSize = null;
+let calibWorlds = [[0, 0], [6, 0], [6, 4], [0, 4]];
 let calibNat = { w: 1920, h: 1080 };
+
+function pointPrompt(i) {
+  const roles = ['地面原点 P1', 'X 轴角点 P2', '对角角点 P3', 'Y 轴角点 P4'];
+  const w = calibWorlds[i];
+  const coord = w ? ' (' + Number(w[0]).toFixed(2) + ', ' + Number(w[1]).toFixed(2) + ') m' : '';
+  return (roles[i] || ('P' + (i + 1))) + coord;
+}
 
 function drawCalib() {
   const svg = $('calibSvg');
   const ns = 'http://www.w3.org/2000/svg';
   svg.innerHTML = '';
+
+  // 先用青色虚线绘制当前生效的已保存标定角点，方便核对相机是否移动或角点方向是否颠倒
+  if (calibSavedPts && calibSavedPts.length === 4) {
+    const sx = calibSavedSize && calibSavedSize[0] ? calibNat.w / calibSavedSize[0] : 1;
+    const sy = calibSavedSize && calibSavedSize[1] ? calibNat.h / calibSavedSize[1] : 1;
+    const scaled = calibSavedPts.map((p) => [p[0] * sx, p[1] * sy]);
+    const oldPoly = document.createElementNS(ns, 'polygon');
+    oldPoly.setAttribute('points', scaled.map((p) => p[0] + ',' + p[1]).join(' '));
+    oldPoly.setAttribute('fill', 'none');
+    oldPoly.setAttribute('stroke', '#38bdf8');
+    oldPoly.setAttribute('stroke-width', Math.max(1.5, calibNat.w * 0.0016));
+    oldPoly.setAttribute('stroke-dasharray', Math.round(calibNat.w * 0.008) + ' ' + Math.round(calibNat.w * 0.005));
+    svg.appendChild(oldPoly);
+    scaled.forEach((p, i) => {
+      const t = document.createElementNS(ns, 'text');
+      t.setAttribute('x', p[0] + calibNat.w * 0.008);
+      t.setAttribute('y', p[1] + calibNat.w * 0.022);
+      t.setAttribute('fill', '#7dd3fc');
+      t.setAttribute('font-size', calibNat.w * 0.02);
+      t.textContent = '原P' + (i + 1);
+      svg.appendChild(t);
+    });
+  }
+
   if (calibPts.length > 1) {
-    const pl = document.createElementNS(ns, 'polyline');
+    const elTag = calibPts.length === 4 ? 'polygon' : 'polyline';
+    const pl = document.createElementNS(ns, elTag);
     pl.setAttribute('points', calibPts.map((p) => p[0] + ',' + p[1]).join(' '));
-    pl.setAttribute('fill', 'none');
+    pl.setAttribute('fill', calibPts.length === 4 ? 'rgba(245, 158, 11, 0.12)' : 'none');
     pl.setAttribute('stroke', '#f59e0b');
-    pl.setAttribute('stroke-width', Math.max(2, calibNat.w * 0.002));
+    pl.setAttribute('stroke-width', Math.max(2, calibNat.w * 0.0022));
     svg.appendChild(pl);
   }
   calibPts.forEach((p, i) => {
@@ -302,37 +416,65 @@ function drawCalib() {
     const t = document.createElementNS(ns, 'text');
     t.setAttribute('x', p[0] + calibNat.w * 0.012);
     t.setAttribute('y', p[1] - calibNat.w * 0.01);
-    t.setAttribute('fill', '#fca5a5');
-    t.setAttribute('font-size', calibNat.w * 0.03);
-    t.textContent = String(i + 1);
+    t.setAttribute('fill', '#fef08a');
+    t.setAttribute('font-size', calibNat.w * 0.026);
+    t.textContent = 'P' + (i + 1);
     svg.appendChild(t);
   });
   $('calibSave').disabled = calibPts.length !== 4;
-  const names = ['左上角', '右上角', '右下角', '左下角'];
   const step = $('calibStep');
   if (calibPts.length >= 4) {
-    step.textContent = '已点 4/4，点「保存标定」保存';
+    step.textContent = '已点满 4/4 个物理地面控制点，确认顺序无误后点击「保存标定」';
     step.className = 'calib-step ok';
   } else {
-    step.textContent = '已点 ' + calibPts.length + '/4，请点击：' + names[calibPts.length];
+    step.textContent = '进度 ' + calibPts.length + '/4 — 请在画面中点击：' + pointPrompt(calibPts.length);
     step.className = 'calib-step';
   }
 }
 
+function renderCalibWorlds(info) {
+  const worlds = info.shared || [];
+  if (worlds.length === 4) {
+    calibWorlds = worlds;
+    if ($('worldW') && Number(worlds[1][0]) > 0) $('worldW').value = Number(worlds[1][0]);
+    if ($('worldH') && Number(worlds[2][1]) > 0) $('worldH').value = Number(worlds[2][1]);
+  }
+  $('calibWorlds').innerHTML = worlds.map((p, i) =>
+    '<span><b>P' + (i + 1) + '</b> (' + Number(p[0]).toFixed(2) + ', ' + Number(p[1]).toFixed(2) + ') m</span>'
+  ).join('') +
+    '<span class="muted">来源：' + (info.shared_file || 'common_ground.json') +
+    (info.world_hash ? ' · world_hash ' + info.world_hash : '') + '</span>';
+}
+
 async function openCalib() {
   $('calibModal').hidden = false;
-  $('calibRoiFull').checked = false;
   let info = { shared: [], shared_file: 'common_ground.json' };
   try {
     info = await (await fetch('/api/calib/info')).json();
   } catch (e) {}
-  const worlds = info.shared || [];
-  $('calibWorlds').innerHTML = worlds.map((p, i) =>
-    '<span>P' + (i + 1) + ' (' + Number(p[0]).toFixed(2) + ', ' + Number(p[1]).toFixed(2) + ')</span>'
-  ).join('') +
-    '<span class="muted">世界坐标来自 ' + (info.shared_file || 'common_ground.json') +
-    (info.world_hash ? '，当前 world_hash ' + info.world_hash : '') + '</span>';
+  $('calibRoiFull').checked = info.roi_source === 'full';
+  calibSavedPts = Array.isArray(info.corners_pixel) ? info.corners_pixel : [];
+  calibSavedSize = Array.isArray(info.image_size) ? info.image_size : null;
+  renderCalibWorlds(info);
   loadCalibFrame();
+}
+
+if ($('btnSaveWorld')) {
+  $('btnSaveWorld').onclick = async () => {
+    const w = parseFloat($('worldW').value);
+    const h = parseFloat($('worldH').value);
+    const r = await api('/api/calib/world', { width_m: w, height_m: h });
+    const step = $('calibStep');
+    if (r.ok) {
+      renderCalibWorlds({ shared: r.shared, shared_file: 'common_ground.json', world_hash: r.world_hash });
+      drawCalib();
+      step.className = 'calib-step ok';
+      step.textContent = r.msg;
+    } else {
+      step.className = 'calib-step err';
+      step.textContent = r.msg || '更新失败';
+    }
+  };
 }
 
 function loadCalibFrame() {
